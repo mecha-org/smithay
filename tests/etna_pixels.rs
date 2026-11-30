@@ -991,6 +991,112 @@ mod capture {
         ));
     }
 
+    /// XRGB sources with X bytes 0x00 and mixed junk.
+    fn xrgb_sources(w: usize, h: usize) -> [(&'static str, Img); 2] {
+        let rgb = |x: usize, y: usize| {
+            ((x * 3) as u32 % 256) << 16 | ((y * 5) as u32 % 256) << 8 | (x ^ y) as u32 % 256
+        };
+        [
+            ("x=0x00", Img::new(w, h, rgb)),
+            (
+                "x=mixed",
+                Img::new(w, h, move |x, y| {
+                    [0x00u32, 0x01, 0x7f, 0x80, 0xfe, 0xff][(x + y) % 6] << 24 | rgb(x, y)
+                }),
+            ),
+        ]
+    }
+
+    /// `src` copied into `dst` at `(dx, dy)` with alpha forced to 0xff.
+    fn opaque_copy(dst: &mut Img, src: &Img, (sx, sy, w, h): (i32, i32, i32, i32), (dx, dy): (i32, i32)) {
+        dst.blend_from(src, true, (sx, sy, w, h), (dx, dy), 255, false);
+    }
+
+    #[cfg(feature = "backend_gbm")]
+    #[test]
+    fn blit_xrgb_into_argb_is_opaque() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        const SENTINEL: u32 = 0x5a3c_1e0f;
+        let (w, h) = (150usize, 90usize);
+        for (what, img) in xrgb_sources(w, h) {
+            let mut a = etna_util::gbm_dmabuf(Fourcc::Xrgb8888, w as u32, h as u32).unwrap();
+            etna_util::write_dmabuf(&a, &img);
+            let mut b = etna_util::gbm_dmabuf(Fourcc::Argb8888, w as u32, h as u32).unwrap();
+            etna_util::write_dmabuf(&b, &Img::filled(w, h, SENTINEL));
+            let (src, dst) = ((3, 4, 120, 70), (20, 10, 120, 70));
+            let sync = {
+                let fa = r.bind(&mut a).unwrap();
+                let mut fb = r.bind(&mut b).unwrap();
+                r.blit(
+                    &fa,
+                    &mut fb,
+                    prect(src.0, src.1, src.2, src.3),
+                    prect(dst.0, dst.1, dst.2, dst.3),
+                    TextureFilter::Linear,
+                )
+                .unwrap()
+            };
+            sync.wait().unwrap();
+            let mut want = Img::filled(w, h, SENTINEL);
+            opaque_copy(&mut want, &img, src, (dst.0, dst.1));
+            assert_close(
+                &etna_util::read_dmabuf(&b),
+                &want,
+                0,
+                &format!("xrgb->argb blit {what}"),
+            );
+        }
+    }
+
+    #[test]
+    fn frame_copy_xrgb_into_argb_is_opaque() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (w, h) = (150i32, 90i32);
+        for (what, img) in xrgb_sources(w as usize, h as usize) {
+            let tex = r
+                .import_memory(&img.bytes(), Fourcc::Xrgb8888, (w, h).into(), false)
+                .unwrap();
+            // Both draw plans: no opaque region, and the whole texture declared opaque.
+            for opaque in [&[][..], &[prect(0, 0, w, h)][..]] {
+                let mut buf: EtnaBuffer =
+                    Offscreen::<EtnaBuffer>::create_buffer(&mut r, Fourcc::Argb8888, (w, h).into()).unwrap();
+                let fb = {
+                    let mut fb = r.bind(&mut buf).unwrap();
+                    let mut f = r.render(&mut fb, (w, h).into(), Transform::Normal).unwrap();
+                    f.clear(color(0x0000_0000), &[prect(0, 0, w, h)]).unwrap();
+                    f.render_texture_from_to(
+                        &tex,
+                        Rectangle::from_size((w as f64, h as f64).into()),
+                        prect(0, 0, w, h),
+                        &[prect(0, 0, w, h)],
+                        opaque,
+                        Transform::Normal,
+                        1.0,
+                    )
+                    .unwrap();
+                    let _not_waited = f.finish().unwrap();
+                    fb
+                };
+                let m = r
+                    .copy_framebuffer(&fb, brect(0, 0, w, h), Fourcc::Argb8888)
+                    .unwrap();
+                let got = pixels(r.map_texture(&m).unwrap(), w as usize, h as usize);
+                let mut want = Img::filled(w as usize, h as usize, 0);
+                opaque_copy(&mut want, &img, (0, 0, w, h), (0, 0));
+                assert_close(
+                    &got,
+                    &want,
+                    0,
+                    &format!("xrgb->argb frame {what}, opaque {}", opaque.len()),
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "backend_gbm")]
     #[test]
     fn blit_between_dmabufs_1to1() {
