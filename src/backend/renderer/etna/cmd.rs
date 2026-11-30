@@ -96,7 +96,18 @@ impl Rect {
     }
 }
 
-/// A surface as the 2D core sees it: one plane in one BO.
+/// A chroma plane of a YUV source: where the 2D core reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaneDesc {
+    pub(crate) bo: BoId,
+    /// Byte offset of the plane's first sample in the BO.
+    pub(crate) offset: u32,
+    /// Bytes per row.
+    pub(crate) stride: u32,
+}
+
+/// A surface as the 2D core sees it: one plane in one BO, plus the U and V planes of a planar
+/// YUV source (`DE_UPLANE_*`, `DE_VPLANE_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SurfDesc {
     pub(crate) bo: BoId,
@@ -111,12 +122,36 @@ pub(crate) struct SurfDesc {
     pub(crate) tiling: Tiling,
     /// Whether the alpha channel is meaningful (ARGB) or undefined (XRGB, read as opaque).
     pub(crate) has_alpha: bool,
+    /// The U plane: NV12's interleaved UV plane, or I420/YV12's U (Cb) plane. `None` for RGB and
+    /// packed YUV.
+    pub(crate) u: Option<PlaneDesc>,
+    /// The V (Cr) plane of I420/YV12. `None` otherwise.
+    pub(crate) v: Option<PlaneDesc>,
 }
 
 impl SurfDesc {
     fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.width as i32, self.height as i32)
     }
+
+    /// Whether the 2D core reads this surface as YUV (converted to RGB by the filter blit only).
+    pub(crate) fn is_yuv(&self) -> bool {
+        matches!(
+            self.format,
+            DE_FORMAT_NV12 | DE_FORMAT_YV12 | DE_FORMAT_YUY2 | DE_FORMAT_UYVY
+        )
+    }
+}
+
+/// `PE_CONTROL` of an op reading a YUV source: YUV→RGB, BT.601 limited range (GLES's default).
+const YUV_TO_RGB_601: u32 = VIVS_DE_PE_CONTROL_YUVRGB_ENABLE | VIVS_DE_PE_CONTROL_YUV_601;
+
+/// `BIT_BLT` and `STRETCH_BLT` never read a YUV source (phase 5: the CSC was proven through the
+/// filter blit only). A YUV source there is a caller bug: refused, with a `debug_assert!`.
+fn refuse_yuv(op: &str, src: &SurfDesc) -> bool {
+    let yuv = src.is_yuv();
+    debug_assert!(!yuv, "{op} from a YUV source; use the filter blit");
+    yuv
 }
 
 /// A 2D-pipe command buffer, copied into an `etna_cmd_stream` by `Device::submit`.
@@ -205,7 +240,11 @@ impl CmdBuf {
 
     /// 1:1 copy or blend of `src` into `dst`, one `(src rect, dst rect)` pair at a time.
     /// Each pair is clipped to both surfaces.
+    /// Never from a YUV source (see [`refuse_yuv`]).
     pub(crate) fn blit(&mut self, dst: &SurfDesc, src: &SurfDesc, blend: Blend, pairs: &[(Rect, Rect)]) {
+        if refuse_yuv("blit", src) {
+            return;
+        }
         let (sb, db) = (src.bounds(), dst.bounds());
         let pairs: Vec<(Rect, Rect)> = pairs
             .iter()
@@ -246,6 +285,9 @@ impl CmdBuf {
         dst_rect: Rect,
         clips: &[Rect],
     ) {
+        if refuse_yuv("stretch", src) {
+            return;
+        }
         debug_assert_eq!(
             src.tiling,
             Tiling::Linear,
@@ -304,6 +346,9 @@ impl CmdBuf {
     /// Phase 0 (Q2, Q3): only 3 taps (1 and 9 hang the core), and never from a tiled or
     /// super-tiled source (that MMU-faults the core): such a call is a bug and emits nothing.
     /// Each op ends with cs2d's full stall barrier ([`Self::finish_vr_op`]).
+    ///
+    /// A YUV `src` (phase 5) is converted to RGB on the way (`PE_CONTROL.YUVRGB`, BT.601 limited
+    /// range) and blended as XRGB; its U/V planes are programmed with the source.
     /// After `cs_filter_blit_windows`' one-pass branch in cs2d.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn filter(
@@ -364,6 +409,10 @@ impl CmdBuf {
             self.load_state(VIVS_DE_VERTI_FILTER_KERNEL(0), &kernel);
             self.dst_block(dst, VIVS_DE_DEST_CONFIG_COMMAND_ONE_PASS_FILTER_BLT);
             self.vr_src_block(src);
+            // After the dst block's reset to 0: YUV→RGB for a YUV source (cs2d `pe_final`).
+            if src.is_yuv() {
+                self.state(VIVS_DE_PE_CONTROL, YUV_TO_RGB_601);
+            }
             self.blend_block(blend, src.has_alpha);
             self.state(VIVS_DE_STRETCH_FACTOR_LOW, VIVS_DE_STRETCH_FACTOR_LOW_X(h.step));
             self.state(VIVS_DE_STRETCH_FACTOR_HIGH, VIVS_DE_STRETCH_FACTOR_HIGH_Y(v.step));
@@ -421,6 +470,9 @@ impl CmdBuf {
         transform: Transform,
         pairs: &[(Rect, Rect)],
     ) {
+        if refuse_yuv("blit_transformed", src) {
+            return;
+        }
         let (sb, db) = (src.bounds(), dst.bounds());
         let surf_size: Size<i32, Physical> = (sb.w, sb.h).into();
         let pairs: Vec<(Rect, Rect)> = pairs
@@ -572,7 +624,7 @@ impl CmdBuf {
             VIVS_DE_ROP,
             VIVS_DE_ROP_ROP_FG(0xcc) | VIVS_DE_ROP_ROP_BG(0xcc) | VIVS_DE_ROP_TYPE_ROP4,
         );
-        // No YUV conversion; dithering off.
+        // No YUV conversion (a filter from a YUV source sets it after this); dithering off.
         self.state(VIVS_DE_PE_CONTROL, 0);
         self.state(VIVS_DE_PE_DITHER_LOW, 0xffff_ffff);
         self.state(VIVS_DE_PE_DITHER_HIGH, 0xffff_ffff);
@@ -642,7 +694,8 @@ impl CmdBuf {
     }
 
     /// cs2d `vr_src`: the VR reads address, stride and config only (not `SRC_ORIGIN`/`SIZE`,
-    /// which it replaces with its own registers). LINEAR only (see [`Self::filter`]).
+    /// which it replaces with its own registers), plus a planar YUV source's U and V planes.
+    /// LINEAR only (see [`Self::filter`]).
     fn vr_src_block(&mut self, src: &SurfDesc) {
         debug_assert!(src.stride.is_multiple_of(4) && src.offset.is_multiple_of(4));
         debug_assert!(
@@ -665,6 +718,26 @@ impl CmdBuf {
                 | VIVS_DE_SRC_CONFIG_TILED_DISABLE,
         );
         self.state(VIVS_DE_SRC_EX_CONFIG, VIVS_DE_SRC_EX_CONFIG_SUPER_TILED_DISABLE);
+        debug_assert_eq!(
+            (src.u.is_some(), src.v.is_some()),
+            match src.format {
+                DE_FORMAT_NV12 => (true, false),
+                DE_FORMAT_YV12 => (true, true),
+                _ => (false, false),
+            },
+            "chroma planes of DE_FORMAT {:#x}",
+            src.format
+        );
+        if let Some(u) = src.u {
+            debug_assert!(u.stride.is_multiple_of(4) && u.offset.is_multiple_of(4));
+            self.reloc(VIVS_DE_UPLANE_ADDRESS, u.bo, u.offset, false);
+            self.state(VIVS_DE_UPLANE_STRIDE, VIVS_DE_UPLANE_STRIDE_STRIDE(u.stride));
+        }
+        if let Some(v) = src.v {
+            debug_assert!(v.stride.is_multiple_of(4) && v.offset.is_multiple_of(4));
+            self.reloc(VIVS_DE_VPLANE_ADDRESS, v.bo, v.offset, false);
+            self.state(VIVS_DE_VPLANE_STRIDE, VIVS_DE_VPLANE_STRIDE_STRIDE(v.stride));
+        }
     }
 
     /// cs2d `vr_kick`: one VR draw of target window `w`, its first pixel sampling `(ox, oy)`.
@@ -963,6 +1036,8 @@ mod tests {
             },
             tiling,
             has_alpha,
+            u: None,
+            v: None,
         }
     }
 
@@ -2180,5 +2255,225 @@ mod tests {
         let mut c = CmdBuf::new_for_test();
         oversize_filter(&mut c, 16, 8192, 8192, 4);
         assert!(!c.is_empty());
+    }
+
+    // --- YUV sources (phase 5) ------------------------------------------------------------------
+
+    const YUV_CSC: u32 = VIVS_DE_PE_CONTROL_YUVRGB_ENABLE | VIVS_DE_PE_CONTROL_YUV_601;
+
+    fn plane(bo: usize, offset: u32, stride: u32) -> PlaneDesc {
+        PlaneDesc {
+            bo: BoId(bo),
+            offset,
+            stride,
+        }
+    }
+
+    /// A 64×48 LINEAR YUV source in BO 1 with the given `DE_FORMAT` and chroma planes.
+    fn yuv(format: u32, stride: u32, u: Option<PlaneDesc>, v: Option<PlaneDesc>) -> SurfDesc {
+        SurfDesc {
+            bo: BoId(1),
+            offset: 0,
+            stride,
+            width: 64,
+            height: 48,
+            format,
+            tiling: Tiling::Linear,
+            has_alpha: false,
+            u,
+            v,
+        }
+    }
+
+    fn nv12() -> SurfDesc {
+        yuv(DE_FORMAT_NV12, 64, Some(plane(1, 64 * 48, 64)), None)
+    }
+
+    /// I420 or YV12 as the 2D core sees it: U and V already resolved from the DRM planes.
+    fn yv12(u: PlaneDesc, v: PlaneDesc) -> SurfDesc {
+        yuv(DE_FORMAT_YV12, 64, Some(u), Some(v))
+    }
+
+    fn yuv_filter(c: &mut CmdBuf, s: &SurfDesc) {
+        c.filter(
+            &dst(),
+            s,
+            Blend::Over { global_alpha: 255 },
+            (0.0, 0.0, 64.0, 48.0),
+            Rect::new(0, 0, 64, 48),
+            s.bounds(),
+            &[Rect::new(0, 0, 64, 48)],
+        );
+    }
+
+    /// `(bo, offset)` of the reloc patched into the (single) write to `addr` in `cmds`.
+    fn reloc_of(c: &CmdBuf, cmds: &[Cmd], addr: u32) -> (BoId, u32) {
+        let at: Vec<usize> = cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Cmd::State { at, addr: a, .. } if *a == addr => Some(at + 1),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(at.len(), 1, "writes to {addr:#x}");
+        let r = c
+            .relocs
+            .iter()
+            .find(|r| r.word == at[0])
+            .unwrap_or_else(|| panic!("no reloc at {addr:#x}"));
+        assert!(!r.write);
+        (r.bo, r.offset)
+    }
+
+    /// Index (in `cmds`) of the last write to `addr`.
+    fn last_index(cmds: &[Cmd], addr: u32) -> usize {
+        cmds.iter()
+            .rposition(|cmd| matches!(cmd, Cmd::State { addr: a, .. } if *a == addr))
+            .unwrap_or_else(|| panic!("no write to {addr:#x}"))
+    }
+
+    #[test]
+    fn yuv_source_programs_planes_and_csc() {
+        // NV12: U plane only, YUV→RGB with BT.601 after the dst block's reset.
+        let mut c = CmdBuf::new_for_test();
+        let s = nv12();
+        yuv_filter(&mut c, &s);
+        let cmds = decode_op(&c, 0);
+        let src_cfg = last_write(&cmds, VIVS_DE_SRC_CONFIG);
+        assert_eq!(
+            src_cfg & VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__MASK,
+            VIVS_DE_SRC_CONFIG_SOURCE_FORMAT(DE_FORMAT_NV12)
+        );
+        assert_eq!(
+            src_cfg & VIVS_DE_SRC_CONFIG_PE10_SOURCE_FORMAT__MASK,
+            DE_FORMAT_NV12 & 0xf
+        );
+        assert_eq!(reloc_of(&c, &cmds, VIVS_DE_SRC_ADDRESS), (BoId(1), 0));
+        assert_eq!(reloc_of(&c, &cmds, VIVS_DE_UPLANE_ADDRESS), (BoId(1), 64 * 48));
+        assert_eq!(writes(&cmds, VIVS_DE_UPLANE_STRIDE), vec![64]);
+        assert!(writes(&cmds, VIVS_DE_VPLANE_ADDRESS).is_empty());
+        assert!(writes(&cmds, VIVS_DE_VPLANE_STRIDE).is_empty());
+        assert_eq!(last_write(&cmds, VIVS_DE_PE_CONTROL), YUV_CSC);
+        assert!(last_index(&cmds, VIVS_DE_PE_CONTROL) > last_index(&cmds, VIVS_DE_DEST_CONFIG));
+        // Blended as XRGB: the source alpha is never read.
+        assert_eq!(
+            last_write(&cmds, VIVS_DE_ALPHA_MODES) & VIVS_DE_ALPHA_MODES_GLOBAL_SRC_ALPHA_MODE__MASK,
+            VIVS_DE_ALPHA_MODES_GLOBAL_SRC_ALPHA_MODE_GLOBAL
+        );
+        assert_eq!(kicks(&cmds).len(), 1);
+
+        // YUV420 (U = DRM plane 1) and YVU420 (U = DRM plane 2), planes in their own BOs.
+        let (p1, p2) = (plane(2, 64, 32), plane(3, 128, 32));
+        for (u, v) in [(p1, p2), (p2, p1)] {
+            let mut c = CmdBuf::new_for_test();
+            yuv_filter(&mut c, &yv12(u, v));
+            let cmds = decode_op(&c, 0);
+            assert_eq!(
+                last_write(&cmds, VIVS_DE_SRC_CONFIG) & VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__MASK,
+                VIVS_DE_SRC_CONFIG_SOURCE_FORMAT(DE_FORMAT_YV12)
+            );
+            assert_eq!(reloc_of(&c, &cmds, VIVS_DE_UPLANE_ADDRESS), (u.bo, u.offset));
+            assert_eq!(writes(&cmds, VIVS_DE_UPLANE_STRIDE), vec![u.stride]);
+            assert_eq!(reloc_of(&c, &cmds, VIVS_DE_VPLANE_ADDRESS), (v.bo, v.offset));
+            assert_eq!(writes(&cmds, VIVS_DE_VPLANE_STRIDE), vec![v.stride]);
+            assert_eq!(last_write(&cmds, VIVS_DE_PE_CONTROL), YUV_CSC);
+        }
+
+        // Packed: no chroma planes, still converted.
+        for format in [DE_FORMAT_YUY2, DE_FORMAT_UYVY] {
+            let mut c = CmdBuf::new_for_test();
+            yuv_filter(&mut c, &yuv(format, 128, None, None));
+            let cmds = decode_op(&c, 0);
+            assert!(writes(&cmds, VIVS_DE_UPLANE_ADDRESS).is_empty());
+            assert!(writes(&cmds, VIVS_DE_VPLANE_ADDRESS).is_empty());
+            assert_eq!(last_write(&cmds, VIVS_DE_PE_CONTROL), YUV_CSC);
+        }
+    }
+
+    #[test]
+    fn rgb_ops_reset_pe_control() {
+        let mut c = CmdBuf::new_for_test();
+        yuv_filter(&mut c, &nv12());
+        let s = src(Tiling::Linear);
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            (0.0, 0.0, 64.0, 64.0),
+            Rect::new(0, 0, 32, 32),
+            s.bounds(),
+            &[R],
+        );
+        c.blit(&dst(), &s, Blend::Copy, &[(R, R)]);
+        let pair = tpair(Transform::_90, 64, 64, Rect::new(0, 0, 20, 10), (0, 0));
+        c.blit_transformed(&dst(), &s, Blend::Copy, Transform::_90, &[pair]);
+        c.clear(&dst(), 0, &[R]);
+        c.stretch(
+            &dst(),
+            &s,
+            Blend::Copy,
+            Rect::new(0, 0, 8, 8),
+            Rect::new(0, 0, 40, 40),
+            &[R],
+        );
+        assert_eq!(c.op_ends.len(), 6);
+        assert_eq!(last_write(&decode_op(&c, 0), VIVS_DE_PE_CONTROL), YUV_CSC);
+        for op in 1..6 {
+            let cmds = decode_op(&c, op);
+            assert_eq!(writes(&cmds, VIVS_DE_PE_CONTROL), vec![0], "op {op}");
+            assert!(writes(&cmds, VIVS_DE_UPLANE_ADDRESS).is_empty(), "op {op}");
+        }
+    }
+
+    /// BIT_BLT and STRETCH never read a YUV source.
+    fn yuv_bitblt_ops() -> Vec<(&'static str, fn(&mut CmdBuf, &SurfDesc))> {
+        vec![
+            ("blit", |c, s| c.blit(&dst(), s, Blend::Copy, &[(R, R)])),
+            ("blit_transformed", |c, s| {
+                let pair = (Rect::new(0, 0, 20, 10), Rect::new(0, 0, 10, 20));
+                c.blit_transformed(&dst(), s, Blend::Copy, Transform::_90, &[pair])
+            }),
+            ("blit_transformed normal", |c, s| {
+                c.blit_transformed(&dst(), s, Blend::Copy, Transform::Normal, &[(R, R)])
+            }),
+            ("stretch", |c, s| {
+                c.stretch(
+                    &dst(),
+                    s,
+                    Blend::Copy,
+                    Rect::new(0, 0, 8, 8),
+                    Rect::new(0, 0, 40, 40),
+                    &[R],
+                )
+            }),
+        ]
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn yuv_never_bitblt() {
+        let sources = [
+            nv12(),
+            yv12(plane(1, 64 * 48, 32), plane(1, 64 * 48 + 32 * 24, 32)),
+            yuv(DE_FORMAT_YUY2, 128, None, None),
+            yuv(DE_FORMAT_UYVY, 128, None, None),
+        ];
+        for (name, op) in yuv_bitblt_ops() {
+            for s in &sources {
+                let mut c = CmdBuf::new_for_test();
+                op(&mut c, s);
+                assert!(c.is_empty(), "{name} from {:#x}", s.format);
+                assert!(c.relocs.is_empty() && c.op_ends.is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn yuv_bitblt_panics_in_debug() {
+        for (name, op) in yuv_bitblt_ops() {
+            let r = std::panic::catch_unwind(|| op(&mut CmdBuf::new_for_test(), &nv12()));
+            assert!(r.is_err(), "{name} did not refuse a YUV source");
+        }
     }
 }

@@ -643,28 +643,32 @@ impl EtnaRenderer {
         self.target_cache.retain(|weak, _| !weak.is_gone());
     }
 
-    /// Import a validated dmabuf's single plane as a [`Surface`].
+    /// Import a validated dmabuf's planes as a [`Surface`]. Planes whose fds refer to the same
+    /// file (equal `st_dev`/`st_ino`) as an earlier plane share its BO; every other fd is
+    /// imported once.
     fn import_surface(
         &self,
         dmabuf: &Dmabuf,
         format: PixFormat,
         tiling: Tiling,
     ) -> Result<Surface, EtnaError> {
-        let fd = dmabuf.handles().next().ok_or(EtnaError::BadLayout("no plane"))?;
-        let offset = dmabuf.offsets().next().unwrap_or(0);
-        let stride = dmabuf.strides().next().unwrap_or(0);
+        let mut imported: Vec<(_, Arc<Bo>)> = Vec::new();
+        let mut planes = Vec::with_capacity(dmabuf.num_planes());
+        for ((fd, offset), stride) in dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()) {
+            let st = rustix::fs::fstat(fd).map_err(|_| EtnaError::BadLayout("fstat on a dmabuf plane"))?;
+            let file = (st.st_dev, st.st_ino);
+            let bo = match imported.iter().find(|(f, _)| *f == file) {
+                Some((_, bo)) => bo.clone(),
+                None => {
+                    let bo = Arc::new(Bo::from_dmabuf(&self.device, fd)?);
+                    imported.push((file, bo.clone()));
+                    bo
+                }
+            };
+            planes.push((bo, offset, stride));
+        }
         let size = dmabuf.size();
-        let bo = Arc::new(Bo::from_dmabuf(&self.device, fd)?);
-        Surface::new(
-            bo,
-            format,
-            tiling,
-            size.w as u32,
-            size.h as u32,
-            offset,
-            stride,
-            false,
-        )
+        Surface::from_planes(format, tiling, size.w as u32, size.h as u32, planes)
     }
 
     /// A new linear, CPU-writable surface of `size`.
@@ -881,6 +885,9 @@ impl Bind<Dmabuf> for EtnaRenderer {
             Some(s) => s.clone(),
             None => {
                 let (format, tiling) = validate_dmabuf(dmabuf)?;
+                if format.is_yuv() {
+                    return Err(EtnaError::UnsupportedFormat(format.fourcc()));
+                }
                 if tiling != Tiling::Linear {
                     return Err(EtnaError::UnsupportedModifier(dmabuf.format().modifier.into()));
                 }
@@ -1003,7 +1010,7 @@ impl ExportMem for EtnaRenderer {
         export(&target.surface, region, format)
     }
 
-    /// Copies `region` out on the CPU; LINEAR textures only, in their own format.
+    /// Copies `region` out on the CPU; LINEAR RGB textures only, in their own format.
     fn copy_texture(
         &mut self,
         texture: &EtnaTexture,
@@ -1013,11 +1020,14 @@ impl ExportMem for EtnaRenderer {
         if texture.surface.tiling() != Tiling::Linear {
             return Err(EtnaError::Unsupported("reading a tiled texture"));
         }
+        if texture.surface.is_yuv() {
+            return Err(EtnaError::Unsupported("reading a YUV texture"));
+        }
         export(&texture.surface, region, format)
     }
 
     fn can_read_texture(&mut self, texture: &EtnaTexture) -> Result<bool, EtnaError> {
-        Ok(texture.surface.tiling() == Tiling::Linear)
+        Ok(texture.surface.tiling() == Tiling::Linear && !texture.surface.is_yuv())
     }
 
     fn map_texture<'a>(&mut self, mapping: &'a EtnaMapping) -> Result<&'a [u8], EtnaError> {
@@ -1105,6 +1115,8 @@ pub mod test_support {
             format: super::regs::DE_FORMAT_A8R8G8B8,
             tiling: super::cmd::Tiling::Linear,
             has_alpha: true,
+            u: None,
+            v: None,
         })
     }
 
