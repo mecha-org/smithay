@@ -412,7 +412,7 @@ impl CmdBuf {
     /// state), and has one between consecutive pairs: measured on the Comet, a rotated BIT_BLT
     /// pair drawn right after another without a stall reads one source row too many and writes
     /// it one column outside its DRAW_2D rect. Weston MR !1622 saw artefacts between mirrored
-    /// rects too.
+    /// rects too. Each pair's draw also runs under a clip equal to its dst rect.
     pub(crate) fn blit_transformed(
         &mut self,
         dst: &SurfDesc,
@@ -459,6 +459,9 @@ impl CmdBuf {
                     &surf_size,
                 );
                 self.src_rect(&Rect::new(r.loc.x, r.loc.y, d.w, d.h));
+                // Insurance on top of the stall: writes stay inside this pair's rect. Every op
+                // re-emits its own clip, so nothing is restored.
+                self.clip(d);
                 self.draw_rects(std::slice::from_ref(d));
             }
             self.finish_vr_op();
@@ -2000,6 +2003,50 @@ mod tests {
         let cmds = decode_op(&c, 0);
         assert_eq!(stalls(&cmds), 3);
         assert_eq!(draw_counts(&cmds), vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn blit_transformed_clips_each_pair_to_its_dst() {
+        // A rotated BIT_BLT can write a column past its DRAW_2D rect: each pair's draw runs
+        // under a clip equal to its dst rect.
+        let s = src(Tiling::Linear);
+        for t in ALL_TRANSFORMS.into_iter().filter(|t| *t != Transform::Normal) {
+            let pairs: Vec<(Rect, Rect)> = [
+                (Rect::new(0, 0, 10, 10), (3, 4)),
+                (Rect::new(20, 0, 5, 30), (5, 2)),
+                (Rect::new(0, 40, 64, 4), (7, 1)),
+            ]
+            .into_iter()
+            .map(|(r, at)| tpair(t, 64, 64, r, at))
+            .collect();
+            let mut c = CmdBuf::new_for_test();
+            c.blit_transformed(&dst(), &s, Blend::Copy, t, &pairs);
+            let cmds = decode(&c.words, 0);
+            let (mut tl, mut br) = (None, None);
+            let mut k = 0;
+            for cmd in &cmds {
+                match cmd {
+                    Cmd::State { .. } => {
+                        let one = std::slice::from_ref(cmd);
+                        if let Some(v) = writes(one, VIVS_DE_CLIP_TOP_LEFT).last() {
+                            tl = Some(*v);
+                        }
+                        if let Some(v) = writes(one, VIVS_DE_CLIP_BOTTOM_RIGHT).last() {
+                            br = Some(*v);
+                        }
+                    }
+                    Cmd::Draw { rects } => {
+                        let d = pairs[k].1;
+                        assert_eq!(rects.len(), 1, "{t:?}");
+                        let (x, y, x2, y2) = (d.x as u32, d.y as u32, (d.x + d.w) as u32, (d.y + d.h) as u32);
+                        assert_eq!((tl, br), (Some(xy(x, y)), Some(xy(x2, y2))), "{t:?} pair {k}");
+                        k += 1;
+                    }
+                    Cmd::Stall { .. } => {}
+                }
+            }
+            assert_eq!(k, pairs.len(), "{t:?}");
+        }
     }
 
     #[test]
