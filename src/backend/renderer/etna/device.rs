@@ -20,10 +20,13 @@ use super::{
     ffi::{self, Lib},
 };
 
-/// Command stream size in 32-bit words.
-pub(crate) const STREAM_WORDS: u32 = 0x10000;
+/// Command stream size in 32-bit words: the kernel rejects a submit whose stream is larger than
+/// 128 KiB ("submit arguments out of size limits", `etnaviv_ioctl_gem_submit`).
+pub(crate) const STREAM_WORDS: u32 = 128 * 1024 / 4;
 /// Words libdrm keeps free at the end of a stream for the kernel's LINK.
 const END_CLEARANCE: u32 = 2;
+/// Most words one [`Device::submit`] takes.
+pub(crate) const MAX_SUBMIT_WORDS: usize = (STREAM_WORDS - END_CLEARANCE) as usize;
 /// Cores probed per render node.
 const MAX_CORES: u32 = 4;
 
@@ -239,7 +242,7 @@ impl Device {
         if cmd.words.is_empty() {
             return Err(EtnaError::Unsupported("empty command buffer"));
         }
-        if cmd.words.len() > (STREAM_WORDS - END_CLEARANCE) as usize {
+        if cmd.words.len() > MAX_SUBMIT_WORDS {
             return Err(EtnaError::TooLarge);
         }
         let mut prev = None;

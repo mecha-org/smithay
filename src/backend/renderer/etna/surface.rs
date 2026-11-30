@@ -242,7 +242,6 @@ impl Surface {
     }
 
     /// The layout with the BO registered in `cmd`.
-    #[allow(dead_code)] // used by the frame from the next task on
     pub(crate) fn desc(&self, cmd: &mut CmdBuf) -> SurfDesc {
         SurfDesc {
             bo: cmd.add_bo(&self.bo),
@@ -252,6 +251,19 @@ impl Surface {
 
     pub(crate) fn fourcc(&self) -> Fourcc {
         self.fourcc
+    }
+
+    pub(crate) fn tiling(&self) -> Tiling {
+        self.desc_tmpl.tiling
+    }
+
+    /// Whether the alpha channel is meaningful (ARGB) rather than undefined (XRGB).
+    pub(crate) fn has_alpha(&self) -> bool {
+        self.desc_tmpl.has_alpha
+    }
+
+    pub(crate) fn pix_format(&self) -> PixFormat {
+        PixFormat::from_fourcc(self.fourcc).expect("surfaces only hold PixFormats")
     }
 
     pub(crate) fn width(&self) -> u32 {

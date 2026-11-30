@@ -38,7 +38,6 @@ pub(crate) struct Reloc {
 }
 
 /// Memory layout of a surface.
-#[allow(dead_code)] // constructed by the renderer from the next task on
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tiling {
     Linear,
@@ -49,7 +48,6 @@ pub(crate) enum Tiling {
 }
 
 /// How a source is combined with the destination.
-#[allow(dead_code)] // constructed by the renderer from the next task on
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Blend {
     /// Replace the destination.
@@ -176,7 +174,6 @@ impl CmdBuf {
     }
 }
 
-#[allow(dead_code)] // the renderer (`mod.rs`) starts using the emitters in the next task
 impl CmdBuf {
     /// The [`BoId`] of `bo` in this buffer, adding it on first use. The buffer keeps it alive
     /// until the buffer is dropped, i.e. past the submit.
@@ -308,6 +305,32 @@ impl CmdBuf {
             out.push(start..last);
         }
         out
+    }
+
+    /// The words of `range` (from [`Self::split_ops`]) as a buffer of their own: relocs and op
+    /// ends rebased to the slice, every BO kept (so `BoId`s stay valid and alive until the
+    /// slice is dropped).
+    pub(crate) fn slice(&self, range: Range<usize>) -> CmdBuf {
+        let start = range.start;
+        CmdBuf {
+            words: self.words[range.clone()].to_vec(),
+            relocs: self
+                .relocs
+                .iter()
+                .filter(|r| range.contains(&r.word))
+                .map(|r| Reloc {
+                    word: r.word - start,
+                    ..*r
+                })
+                .collect(),
+            op_ends: self
+                .op_ends
+                .iter()
+                .filter(|&&e| e > start && e <= range.end)
+                .map(|e| e - start)
+                .collect(),
+            bos: self.bos.clone(),
+        }
     }
 
     // --- blocks, after cs2d.c ---------------------------------------------------------------
@@ -934,6 +957,47 @@ mod tests {
         // An op longer than the limit still gets a range of its own.
         let ranges = c.split_ops(1);
         assert_eq!(ranges.len(), 50);
+    }
+
+    #[test]
+    fn slice_rebases_relocs_and_op_ends() {
+        let mut c = CmdBuf::new_for_test();
+        for i in 0..30 {
+            let r = Rect::new(i, i, 4, 4);
+            match i % 3 {
+                0 => c.clear(&dst(), i as u32, &[r]),
+                1 => c.blit(&dst(), &src(Tiling::SuperTiled), Blend::Copy, &[(r, r)]),
+                _ => c.stretch(
+                    &dst(),
+                    &src(Tiling::Linear),
+                    Blend::Over { global_alpha: 99 },
+                    Rect::new(0, 0, 8, 8),
+                    Rect::new(0, 0, 40, 40),
+                    &[r],
+                ),
+            }
+        }
+        let ranges = c.split_ops(c.len() / 4);
+        assert!(ranges.len() >= 4);
+        let mut relocs = Vec::new();
+        let mut op_ends = Vec::new();
+        for range in &ranges {
+            let s = c.slice(range.clone());
+            assert_eq!(s.words, c.words[range.clone()]);
+            assert!(s.relocs.windows(2).all(|w| w[0].word < w[1].word));
+            assert!(s.relocs.iter().all(|r| r.word < s.words.len()));
+            assert_eq!(s.op_ends.last(), Some(&s.words.len()));
+            // Every BO a reloc names is in the slice's list, i.e. kept alive by the slice.
+            assert_eq!(s.bos.len(), c.bos.len());
+            decode(&s.words, 0);
+            relocs.extend(s.relocs.iter().map(|r| Reloc {
+                word: r.word + range.start,
+                ..*r
+            }));
+            op_ends.extend(s.op_ends.iter().map(|e| e + range.start));
+        }
+        assert_eq!(relocs, c.relocs);
+        assert_eq!(op_ends, c.op_ends);
     }
 
     #[test]

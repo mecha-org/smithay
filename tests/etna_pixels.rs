@@ -62,6 +62,21 @@ fn empty_submit_fence_signals_and_exports() {
 }
 
 #[test]
+fn largest_submit_is_accepted() {
+    let Some(_r) = etna_util::renderer() else {
+        return skip();
+    };
+    let mut dev = etna_util::device().unwrap();
+    let mut cmd = CmdBuf::default();
+    while cmd.len() + 2 <= test_support::MAX_SUBMIT_WORDS {
+        cmd.load_state(GL_FLUSH_CACHE, &[GL_FLUSH_CACHE_PE2D]);
+        cmd.end_op();
+    }
+    assert!(cmd.len() + 2 > test_support::MAX_SUBMIT_WORDS);
+    dev.submit(&cmd).unwrap().wait().unwrap();
+}
+
+#[test]
 fn bo_alloc_map_roundtrip() {
     let Some(_r) = etna_util::renderer() else {
         return skip();
@@ -185,4 +200,586 @@ fn shm_style_update_memory_writes_only_region() {
         r.update_memory(&tex, &px(GREEN), Rectangle::new((60, 60).into(), (8, 8).into()))
             .is_err()
     );
+}
+
+/// Frame tests: render into GBM LINEAR targets, read back through the dmabuf mapping and
+/// compare against the CPU references in `etna_util`.
+#[cfg(feature = "backend_gbm")]
+mod frame {
+    use smithay::{
+        backend::{
+            allocator::{Fourcc, dmabuf::Dmabuf},
+            renderer::{
+                Bind, Color32F, Frame, ImportDma, ImportMem, Renderer,
+                etna::{EtnaError, EtnaFrame, EtnaRenderer, EtnaTexture},
+            },
+        },
+        utils::{Physical, Rectangle, Transform},
+    };
+
+    use super::{etna_util, skip};
+    use etna_util::{Img, assert_close, assert_close_where, over_premul};
+
+    const W: usize = 333;
+    const H: usize = 211;
+    const SENTINEL: u32 = 0x5a3c_1e0f;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    fn inside(x: usize, y: usize, r: (i32, i32, i32, i32)) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
+    }
+
+    /// A LINEAR ARGB8888 GBM target filled with `init`.
+    fn target(init: &Img) -> Dmabuf {
+        let t = etna_util::gbm_dmabuf(Fourcc::Argb8888, init.w as u32, init.h as u32).unwrap();
+        etna_util::write_dmabuf(&t, init);
+        t
+    }
+
+    /// Run one frame on `t`, wait for it, read the target back.
+    fn draw(
+        r: &mut EtnaRenderer,
+        t: &mut Dmabuf,
+        f: impl FnOnce(&mut EtnaFrame<'_, '_>) -> Result<(), EtnaError>,
+    ) -> Img {
+        let size = {
+            use smithay::backend::allocator::Buffer;
+            t.size()
+        };
+        let sync = {
+            let mut fb = r.bind(t).unwrap();
+            let mut frame = r
+                .render(&mut fb, (size.w, size.h).into(), Transform::Normal)
+                .unwrap();
+            f(&mut frame).unwrap();
+            frame.finish().unwrap()
+        };
+        sync.wait().unwrap();
+        etna_util::read_dmabuf(t)
+    }
+
+    fn mem_texture(r: &mut EtnaRenderer, img: &Img, fourcc: Fourcc) -> EtnaTexture {
+        r.import_memory(&img.bytes(), fourcc, (img.w as i32, img.h as i32).into(), false)
+            .unwrap()
+    }
+
+    fn full_src(img: &Img) -> Rectangle<f64, smithay::utils::Buffer> {
+        Rectangle::from_size((img.w as f64, img.h as f64).into())
+    }
+
+    /// A gradient that is a valid opaque background.
+    fn gradient(w: usize, h: usize) -> Img {
+        Img::new(w, h, |x, y| {
+            0xff00_0000 | ((x * 255 / w) as u32) << 16 | ((y * 255 / h) as u32) << 8 | ((x + y) % 256) as u32
+        })
+    }
+
+    /// Premultiplied ARGB with alpha 0, 64, 128 and 255 in vertical bands.
+    fn premul_pattern(w: usize, h: usize) -> Img {
+        Img::new(w, h, |x, y| {
+            let a = [0u32, 64, 128, 255][(x * 4 / w).min(3)];
+            let c = |v: usize| (v as u32 % 256) * a / 255;
+            a << 24 | c(x * 7 + y) << 16 | c(y * 3) << 8 | c(x ^ y)
+        })
+    }
+
+    /// XRGB with garbage in the alpha byte.
+    fn xrgb_pattern(w: usize, h: usize) -> Img {
+        Img::new(w, h, |x, y| {
+            ((x * 13 + y * 7) as u32 % 256) << 24
+                | ((x * 3) as u32 % 256) << 16
+                | ((y * 5) as u32 % 256) << 8
+                | ((x * y) as u32 % 256)
+        })
+    }
+
+    #[test]
+    fn output_transform_is_rejected() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut t = target(&Img::filled(64, 32, 0));
+        let mut fb = r.bind(&mut t).unwrap();
+        assert!(matches!(
+            r.render(&mut fb, (32, 64).into(), Transform::_90),
+            Err(EtnaError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn clear_rects_exact() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut t = target(&Img::filled(W, H, SENTINEL));
+        let rects = [
+            (10, 10, 50, 40),
+            (300, 200, 100, 100),
+            (0, 0, 0, 5),
+            (-5, 100, 20, 7),
+        ];
+        let got = draw(&mut r, &mut t, |f| {
+            let at: Vec<_> = rects.iter().map(|&(x, y, w, h)| rect(x, y, w, h)).collect();
+            f.clear(
+                Color32F::new(51.0 / 255.0, 102.0 / 255.0, 153.0 / 255.0, 1.0),
+                &at,
+            )
+        });
+        let want = Img::new(W, H, |x, y| {
+            if rects.iter().any(|&r| inside(x, y, r)) {
+                0xff33_6699
+            } else {
+                SENTINEL
+            }
+        });
+        assert_close(&got, &want, 0, "clear");
+    }
+
+    #[test]
+    fn draw_solid_translucent_blends() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let blue = 0xff00_00ff;
+        let mut t = target(&Img::filled(W, H, blue));
+        let dst = (20, 30, 200, 100);
+        // Damage is relative to dst: (10, 10, 50, 50) → (30, 40, 50, 50) on the target.
+        let damage = (10, 10, 50, 50);
+        let opaque_dst = (250, 150, 40, 40);
+        let got = draw(&mut r, &mut t, |f| {
+            f.draw_solid(
+                rect(dst.0, dst.1, dst.2, dst.3),
+                &[rect(damage.0, damage.1, damage.2, damage.3)],
+                Color32F::new(0.5, 0.0, 0.0, 0.5),
+            )?;
+            f.draw_solid(
+                rect(opaque_dst.0, opaque_dst.1, opaque_dst.2, opaque_dst.3),
+                &[rect(0, 0, 40, 40)],
+                Color32F::new(0.0, 1.0, 0.0, 1.0),
+            )
+        });
+        let red = over_premul(0x8080_0000, blue, 255);
+        let want = Img::new(W, H, |x, y| {
+            if inside(x, y, (30, 40, 50, 50)) {
+                red
+            } else if inside(x, y, opaque_dst) {
+                0xff00_ff00
+            } else {
+                blue
+            }
+        });
+        assert_close(&got, &want, 1, "solid");
+    }
+
+    #[test]
+    fn opaque_copy_xrgb_exact() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (tw, th) = (W + 68, H + 52);
+        let mut t = target(&Img::filled(tw, th, SENTINEL));
+        let src = xrgb_pattern(W, H);
+        let tex = mem_texture(&mut r, &src, Fourcc::Xrgb8888);
+        let got = draw(&mut r, &mut t, |f| {
+            f.render_texture_from_to(
+                &tex,
+                full_src(&src),
+                rect(17, 9, W as i32, H as i32),
+                &[rect(0, 0, W as i32, H as i32)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )
+        });
+        let mut want = Img::filled(tw, th, SENTINEL);
+        want.blend_from(&src, true, (0, 0, W as i32, H as i32), (17, 9), 255, false);
+        assert_close(&got, &want, 0, "xrgb copy");
+    }
+
+    #[test]
+    fn blend_premultiplied_argb() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let bg = gradient(W, H);
+        let mut t = target(&bg);
+        let src = premul_pattern(W - 40, H - 30);
+        let tex = mem_texture(&mut r, &src, Fourcc::Argb8888);
+        let (sw, sh) = (src.w as i32, src.h as i32);
+        let got = draw(&mut r, &mut t, |f| {
+            f.render_texture_from_to(
+                &tex,
+                full_src(&src),
+                rect(25, 11, sw, sh),
+                &[rect(0, 0, sw, sh)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )
+        });
+        let mut want = bg.clone();
+        want.blend_from(&src, false, (0, 0, sw, sh), (25, 11), 255, true);
+        assert_close(&got, &want, 1, "premultiplied blend");
+    }
+
+    #[test]
+    fn global_alpha_fade_within_2() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let bg = gradient(W, H);
+        let argb = premul_pattern(150, 90);
+        let xrgb = xrgb_pattern(150, 90);
+        let ta = mem_texture(&mut r, &argb, Fourcc::Argb8888);
+        let tx = mem_texture(&mut r, &xrgb, Fourcc::Xrgb8888);
+        for alpha in [0.25f32, 0.5, 0.75] {
+            let ga = (alpha * 255.0).round() as u8;
+            let mut t = target(&bg);
+            let got = draw(&mut r, &mut t, |f| {
+                for (tex, img, x) in [(&ta, &argb, 5), (&tx, &xrgb, 170)] {
+                    f.render_texture_from_to(
+                        tex,
+                        full_src(img),
+                        rect(x, 40, 150, 90),
+                        &[rect(0, 0, 150, 90)],
+                        // Opaque regions are ignored when fading.
+                        &[rect(0, 0, 150, 90)],
+                        Transform::Normal,
+                        alpha,
+                    )?;
+                }
+                Ok(())
+            });
+            let mut want = bg.clone();
+            want.blend_from(&argb, false, (0, 0, 150, 90), (5, 40), ga, true);
+            want.blend_from(&xrgb, true, (0, 0, 150, 90), (170, 40), ga, true);
+            assert_close(&got, &want, 2, &format!("fade {alpha}"));
+        }
+    }
+
+    #[test]
+    fn damage_clip_leaves_outside_untouched() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut t = target(&Img::filled(W, H, SENTINEL));
+        let src = premul_pattern(200, 150);
+        let tex = mem_texture(&mut r, &src, Fourcc::Argb8888);
+        let dst = (40, 30, 200, 150);
+        // dst-relative; on the target they clip to (40,30,20,20) and (140,80,100,100).
+        let damage = [
+            rect(-10, -10, 30, 30),
+            rect(100, 50, 200, 200),
+            rect(50, 0, 0, 10),
+            rect(-50, -50, 10, 10),
+        ];
+        // The right half is declared opaque: copied there, blended elsewhere.
+        let opaque = [rect(100, 0, 100, 150)];
+        let got = draw(&mut r, &mut t, |f| {
+            f.render_texture_from_to(
+                &tex,
+                full_src(&src),
+                rect(dst.0, dst.1, dst.2, dst.3),
+                &damage,
+                &opaque,
+                Transform::Normal,
+                1.0,
+            )
+        });
+        let mut want = Img::filled(W, H, SENTINEL);
+        for d in [(40, 30, 20, 20), (140, 80, 100, 100)] {
+            let blend = d.0 < 140;
+            want.blend_from(
+                &src,
+                false,
+                (d.0 - 40, d.1 - 30, d.2, d.3),
+                (d.0, d.1),
+                255,
+                blend,
+            );
+        }
+        assert_close(&got, &want, 1, "damage clip");
+    }
+
+    #[test]
+    fn copy_after_fade_not_scaled() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let bg = gradient(W, H);
+        let a = premul_pattern(100, 80);
+        let b = xrgb_pattern(100, 80);
+        let ta = mem_texture(&mut r, &a, Fourcc::Argb8888);
+        let tb = mem_texture(&mut r, &b, Fourcc::Xrgb8888);
+        let fade = |f: &mut EtnaFrame<'_, '_>| {
+            f.render_texture_from_to(
+                &ta,
+                full_src(&a),
+                rect(10, 10, 100, 80),
+                &[rect(0, 0, 100, 80)],
+                &[],
+                Transform::Normal,
+                0.25,
+            )
+        };
+        let copy = |f: &mut EtnaFrame<'_, '_>| {
+            f.render_texture_from_to(
+                &tb,
+                full_src(&b),
+                rect(150, 100, 100, 80),
+                &[rect(0, 0, 100, 80)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )
+        };
+        let copied = |x, y| inside(x, y, (150, 100, 100, 80));
+        let mut want = bg.clone();
+        want.blend_from(&b, true, (0, 0, 100, 80), (150, 100), 255, false);
+
+        // In one frame (one submit)...
+        let mut t = target(&bg);
+        let got = draw(&mut r, &mut t, |f| {
+            fade(f)?;
+            copy(f)
+        });
+        assert_close_where(&got, &want, 0, "copy after fade, same submit", copied);
+        // ...and across submits.
+        let mut t = target(&bg);
+        draw(&mut r, &mut t, fade);
+        let got = draw(&mut r, &mut t, copy);
+        assert_close_where(&got, &want, 0, "copy after fade, next submit", copied);
+    }
+
+    #[cfg(feature = "renderer_gl")]
+    #[test]
+    fn tiled_and_supertiled_sources_match_linear() {
+        use smithay::backend::allocator::Modifier;
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (w, h) = (W as i32, H as i32);
+        let pattern = etna_util::blocks(W, H, 4, 4);
+        for modifier in [Modifier::Vivante_tiled, Modifier::Vivante_super_tiled] {
+            let src = etna_util::gles_pattern(modifier, w, h, &etna_util::block_rects(w, h, 4, 4))
+                .unwrap_or_else(|e| panic!("{modifier:?} source: {e}"));
+            let tex = r.import_dmabuf(&src, None).unwrap();
+            let mut t = target(&Img::filled(W, H, SENTINEL));
+            let got = draw(&mut r, &mut t, |f| {
+                f.render_texture_from_to(
+                    &tex,
+                    Rectangle::from_size((W as f64, H as f64).into()),
+                    rect(0, 0, w, h),
+                    &[rect(0, 0, w, h)],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                )
+            });
+            assert_close(&got, &pattern, 0, &format!("{modifier:?}"));
+        }
+    }
+
+    /// Whether `(x, y)` of a `w`×`h` block image lies at least `margin` pixels inside its block.
+    fn block_interior(x: i32, y: i32, w: i32, h: i32, n: i32, margin: i32) -> bool {
+        let edge = |v: i32, len: i32| {
+            let b = v * n / len;
+            let (lo, hi) = (
+                etna_util::ceil_div(b * len, n),
+                etna_util::ceil_div((b + 1) * len, n),
+            );
+            v >= lo + margin && v < hi - margin
+        };
+        x >= 0 && y >= 0 && x < w && y < h && edge(x, w) && edge(y, h)
+    }
+
+    #[cfg(feature = "renderer_gl")]
+    #[test]
+    fn scaled_from_supertiled_detiles_first() {
+        use smithay::backend::allocator::Modifier;
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let src = etna_util::gles_pattern(
+            Modifier::Vivante_super_tiled,
+            200,
+            200,
+            &etna_util::block_rects(200, 200, 4, 4),
+        )
+        .unwrap();
+        let tex = r.import_dmabuf(&src, None).unwrap();
+        let mut t = target(&Img::filled(W, H, SENTINEL));
+        let (dx, dy) = (30, 20);
+        // Two damage rects: the stretch is clipped to each.
+        let damage = [rect(0, 0, 60, 100), rect(70, 10, 30, 30)];
+        let mut got = Img::filled(1, 1, 0);
+        // Twice: the second frame reuses the cached shadow, refreshed.
+        for _ in 0..2 {
+            got = draw(&mut r, &mut t, |f| {
+                f.render_texture_from_to(
+                    &tex,
+                    Rectangle::from_size((200.0, 200.0).into()),
+                    rect(dx, dy, 100, 100),
+                    &damage,
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                )
+            });
+        }
+        let want = Img::new(W, H, |x, y| {
+            let (x, y) = (x as i32, y as i32);
+            let in_damage = damage.iter().any(|d| {
+                inside(
+                    (x - dx) as usize,
+                    (y - dy) as usize,
+                    (d.loc.x, d.loc.y, d.size.w, d.size.h),
+                )
+            });
+            if x >= dx && y >= dy && in_damage {
+                etna_util::palette(16)[(((y - dy) * 4 / 100) * 4 + (x - dx) * 4 / 100) as usize]
+            } else {
+                SENTINEL
+            }
+        });
+        assert_close_where(&got, &want, 0, "scaled super-tiled", |x, y| {
+            let (x, y) = (x as i32, y as i32);
+            let local = block_interior(x - dx, y - dy, 100, 100, 4, 3);
+            let outside = !(x >= dx && y >= dy && x < dx + 100 && y < dy + 100);
+            // Interiors of blocks, plus everything outside the damage (must be untouched).
+            local || outside || want.get(x as usize, y as usize) == SENTINEL
+        });
+    }
+
+    #[test]
+    fn stretch_clips_and_leading_edge_trim() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        // 64×64 of 4×4 blocks of 16 px, scaled 2× onto (-32,-32,128,128): only blocks 1..3 of
+        // each axis are visible, at 0..32, 32..64, 64..96.
+        let src = etna_util::blocks(64, 64, 4, 4);
+        let tex = mem_texture(&mut r, &src, Fourcc::Argb8888);
+        let mut t = target(&Img::filled(W, H, SENTINEL));
+        let damage = [rect(32, 32, 50, 40), rect(100, 90, 30, 30)];
+        let got = draw(&mut r, &mut t, |f| {
+            f.render_texture_from_to(
+                &tex,
+                full_src(&src),
+                rect(-32, -32, 128, 128),
+                &damage,
+                &[],
+                Transform::Normal,
+                1.0,
+            )
+        });
+        let pal = etna_util::palette(16);
+        let on = |x: i32, y: i32| {
+            damage.iter().any(|d| {
+                inside(
+                    (x + 32) as usize,
+                    (y + 32) as usize,
+                    (d.loc.x, d.loc.y, d.size.w, d.size.h),
+                )
+            })
+        };
+        let want = Img::new(W, H, |x, y| {
+            let (x, y) = (x as i32, y as i32);
+            if x < 96 && y < 96 && on(x, y) {
+                pal[(((y + 32) / 32) * 4 + (x + 32) / 32) as usize]
+            } else {
+                SENTINEL
+            }
+        });
+        assert_close_where(&got, &want, 0, "stretch clip + trim", |x, y| {
+            let (x, y) = (x as i32, y as i32);
+            want.get(x as usize, y as usize) == SENTINEL || block_interior(x + 32, y + 32, 128, 128, 4, 4)
+        });
+    }
+
+    #[test]
+    fn texture_dropped_before_finish() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut t = target(&Img::filled(W, H, SENTINEL));
+        let src = premul_pattern(120, 100);
+        let dsrc = etna_util::gbm_dmabuf(Fourcc::Argb8888, 120, 100).unwrap();
+        etna_util::write_dmabuf(&dsrc, &src);
+        let dtex = r.import_dmabuf(&dsrc, None).unwrap();
+        let mtex = mem_texture(&mut r, &src, Fourcc::Argb8888);
+        let sync = {
+            let mut fb = r.bind(&mut t).unwrap();
+            let mut f = r
+                .render(&mut fb, (W as i32, H as i32).into(), Transform::Normal)
+                .unwrap();
+            for (tex, x) in [(&dtex, 0), (&mtex, 150)] {
+                f.render_texture_from_to(
+                    tex,
+                    full_src(&src),
+                    rect(x, 0, 120, 100),
+                    &[rect(0, 0, 120, 100)],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                )
+                .unwrap();
+            }
+            drop(dtex);
+            drop(dsrc);
+            drop(mtex);
+            f.finish().unwrap()
+        };
+        sync.wait().unwrap();
+        r.cleanup_texture_cache().unwrap();
+        let got = etna_util::read_dmabuf(&t);
+        let mut want = Img::filled(W, H, SENTINEL);
+        want.blend_from(&src, false, (0, 0, 120, 100), (0, 0), 255, true);
+        want.blend_from(&src, false, (0, 0, 120, 100), (150, 0), 255, true);
+        assert_close(&got, &want, 1, "dropped textures");
+    }
+
+    #[test]
+    fn many_ops_split_submit() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let bg = gradient(W, H);
+        let src = premul_pattern(16, 16);
+        let tex = mem_texture(&mut r, &src, Fourcc::Argb8888);
+        const N: i32 = 4000;
+        let op = |f: &mut EtnaFrame<'_, '_>, i: i32| {
+            f.render_texture_from_to(
+                &tex,
+                full_src(&src),
+                rect((i * 37) % (W as i32 - 8), (i * 11) % (H as i32 - 8), 16, 16),
+                &[rect(0, 0, 16, 16)],
+                &[],
+                Transform::Normal,
+                0.5,
+            )
+        };
+        let mut t = target(&bg);
+        let one = draw(&mut r, &mut t, |f| (0..N).try_for_each(|i| op(f, i)));
+        let mut t = target(&bg);
+        let mut many = Img::filled(1, 1, 0);
+        for i in 0..N {
+            let size = (W as i32, H as i32);
+            let mut fb = r.bind(&mut t).unwrap();
+            let mut f = r.render(&mut fb, size.into(), Transform::Normal).unwrap();
+            op(&mut f, i).unwrap();
+            let sync = f.finish().unwrap();
+            if i == N - 1 {
+                sync.wait().unwrap();
+                drop(fb);
+                many = etna_util::read_dmabuf(&t);
+            }
+        }
+        assert_ne!(one, bg, "nothing was drawn");
+        assert_close(&one, &many, 0, "split submit vs one op per frame");
+    }
 }

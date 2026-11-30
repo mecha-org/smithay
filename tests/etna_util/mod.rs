@@ -72,3 +72,276 @@ pub fn gbm_dmabuf(
     }
     b.build().ok_or_else(|| "no planes".to_string())
 }
+
+// --- CPU references (ported from g2d-probe/src/img.c) ------------------------------------------
+
+/// `ref_over_premul`: premultiplied OVER of `src` scaled by `global_alpha / 255` onto `dst`,
+/// per channel, rounded.
+pub fn over_premul(src: u32, dst: u32, global_alpha: u8) -> u32 {
+    let k = global_alpha as f64 / 255.0;
+    let inv = 1.0 - ((src >> 24) as f64 / 255.0) * k;
+    let mut out = 0;
+    for s in (0..32).step_by(8) {
+        let v = ((src >> s) & 255) as f64 * k + ((dst >> s) & 255) as f64 * inv;
+        out |= (v.round().clamp(0.0, 255.0) as u32) << s;
+    }
+    out
+}
+
+/// A `w`×`h` 32-bpp image, row by row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Img {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u32>,
+}
+
+impl Img {
+    pub fn new(w: usize, h: usize, f: impl Fn(usize, usize) -> u32) -> Img {
+        let px = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| f(x, y))
+            .collect();
+        Img { w, h, px }
+    }
+
+    pub fn filled(w: usize, h: usize, c: u32) -> Img {
+        Img::new(w, h, |_, _| c)
+    }
+
+    pub fn get(&self, x: usize, y: usize) -> u32 {
+        self.px[y * self.w + x]
+    }
+
+    pub fn put(&mut self, x: usize, y: usize, c: u32) {
+        self.px[y * self.w + x] = c;
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        self.px.iter().flat_map(|p| p.to_le_bytes()).collect()
+    }
+
+    /// `ref_blend`: copy or blend `src` rect `(sx, sy, w, h)` to `(dx, dy)`, clipped to `self`.
+    /// An XRGB source (`src_xrgb`) reads as opaque.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend_from(
+        &mut self,
+        src: &Img,
+        src_xrgb: bool,
+        (sx, sy, w, h): (i32, i32, i32, i32),
+        (dx, dy): (i32, i32),
+        global_alpha: u8,
+        blend: bool,
+    ) {
+        for j in 0..h {
+            for i in 0..w {
+                let (tx, ty) = (dx + i, dy + j);
+                if tx < 0 || ty < 0 || tx as usize >= self.w || ty as usize >= self.h {
+                    continue;
+                }
+                let mut s = src.get((sx + i) as usize, (sy + j) as usize);
+                if src_xrgb {
+                    s |= 0xff00_0000;
+                }
+                let o = if blend {
+                    over_premul(s, self.get(tx as usize, ty as usize), global_alpha)
+                } else {
+                    s
+                };
+                self.put(tx as usize, ty as usize, o);
+            }
+        }
+    }
+}
+
+/// Assert that `got` matches `want` within `tol` per channel wherever `check(x, y)` holds.
+#[track_caller]
+pub fn assert_close_where(got: &Img, want: &Img, tol: u8, what: &str, check: impl Fn(usize, usize) -> bool) {
+    assert_eq!((got.w, got.h), (want.w, want.h), "{what}: size");
+    let mut bad = 0usize;
+    let mut first = None;
+    let mut maxdiff = 0u32;
+    for y in 0..got.h {
+        for x in 0..got.w {
+            if !check(x, y) {
+                continue;
+            }
+            let (g, w) = (got.get(x, y), want.get(x, y));
+            let d = (0..32)
+                .step_by(8)
+                .map(|s| (((g >> s) & 255) as i32 - ((w >> s) & 255) as i32).unsigned_abs())
+                .max()
+                .unwrap();
+            maxdiff = maxdiff.max(d);
+            if d > tol as u32 {
+                bad += 1;
+                first.get_or_insert((x, y, g, w));
+            }
+        }
+    }
+    if let Some((x, y, g, w)) = first {
+        panic!(
+            "{what}: {bad} pixels off by more than {tol} (max {maxdiff}); first ({x},{y}) got {g:#010x} want {w:#010x}"
+        );
+    }
+}
+
+#[track_caller]
+pub fn assert_close(got: &Img, want: &Img, tol: u8, what: &str) {
+    assert_close_where(got, want, tol, what, |_, _| true);
+}
+
+/// `n` distinct opaque colours whose channels are exact in 8 bits.
+pub fn palette(n: usize) -> Vec<u32> {
+    (0..n as u32)
+        .map(|i| {
+            let r = (i * 53 + 17) % 256;
+            let g = (i * 97 + 101) % 256;
+            let b = (i * 151 + 29) % 256;
+            0xff00_0000 | r << 16 | g << 8 | b
+        })
+        .collect()
+}
+
+/// A `w`×`h` image of `nx`×`ny` solid blocks coloured from [`palette`].
+pub fn blocks(w: usize, h: usize, nx: usize, ny: usize) -> Img {
+    let pal = palette(nx * ny);
+    Img::new(w, h, |x, y| pal[(y * ny / h) * nx + x * nx / w])
+}
+
+// --- dmabuf CPU access ------------------------------------------------------------------------
+
+#[cfg(feature = "backend_gbm")]
+pub fn read_dmabuf(d: &smithay::backend::allocator::dmabuf::Dmabuf) -> Img {
+    use smithay::backend::allocator::{
+        Buffer,
+        dmabuf::{DmabufMappingMode, DmabufSyncFlags},
+    };
+    let size = d.size();
+    let (w, h) = (size.w as usize, size.h as usize);
+    let stride = d.strides().next().unwrap() as usize;
+    let offset = d.offsets().next().unwrap() as usize;
+    let map = d.map_plane(0, DmabufMappingMode::READ).expect("map_plane");
+    d.sync_plane(0, DmabufSyncFlags::START | DmabufSyncFlags::READ)
+        .expect("sync start");
+    let base = map.ptr() as *const u8;
+    assert!(offset + stride * (h - 1) + w * 4 <= map.length());
+    // SAFETY: inside the mapping, checked above.
+    let img = Img::new(w, h, |x, y| unsafe {
+        (base.add(offset + y * stride + x * 4) as *const u32).read_unaligned()
+    });
+    d.sync_plane(0, DmabufSyncFlags::END | DmabufSyncFlags::READ)
+        .expect("sync end");
+    img
+}
+
+#[cfg(feature = "backend_gbm")]
+pub fn write_dmabuf(d: &smithay::backend::allocator::dmabuf::Dmabuf, img: &Img) {
+    use smithay::backend::allocator::{
+        Buffer,
+        dmabuf::{DmabufMappingMode, DmabufSyncFlags},
+    };
+    let size = d.size();
+    assert_eq!((size.w as usize, size.h as usize), (img.w, img.h));
+    let stride = d.strides().next().unwrap() as usize;
+    let offset = d.offsets().next().unwrap() as usize;
+    let map = d
+        .map_plane(0, DmabufMappingMode::READ | DmabufMappingMode::WRITE)
+        .expect("map_plane");
+    d.sync_plane(0, DmabufSyncFlags::START | DmabufSyncFlags::WRITE)
+        .expect("sync start");
+    let base = map.ptr() as *mut u8;
+    assert!(offset + stride * (img.h - 1) + img.w * 4 <= map.length());
+    for y in 0..img.h {
+        for x in 0..img.w {
+            // SAFETY: inside the mapping, checked above.
+            unsafe { (base.add(offset + y * stride + x * 4) as *mut u32).write_unaligned(img.get(x, y)) };
+        }
+    }
+    d.sync_plane(0, DmabufSyncFlags::END | DmabufSyncFlags::WRITE)
+        .expect("sync end");
+}
+
+/// A GBM buffer of `modifier` on renderD128 filled by smithay's GlesRenderer: each `(x, y, w,
+/// h, argb)` is a GL clear. `Err` when GBM or EGL cannot provide it.
+#[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
+pub fn gles_pattern(
+    modifier: smithay::backend::allocator::Modifier,
+    w: i32,
+    h: i32,
+    rects: &[(i32, i32, i32, i32, u32)],
+) -> Result<smithay::backend::allocator::dmabuf::Dmabuf, String> {
+    use smithay::{
+        backend::{
+            allocator::{
+                Allocator, Buffer, Fourcc,
+                dmabuf::AsDmabuf,
+                gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            },
+            egl::{EGLContext, EGLDisplay},
+            renderer::{Bind, Color32F, Frame, Renderer, gles::GlesRenderer},
+        },
+        utils::{Rectangle, Transform},
+    };
+    let e = |e: &dyn std::fmt::Display| e.to_string();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/dri/renderD128")
+        .map_err(|x| e(&x))?;
+    let fd = smithay::utils::DeviceFd::from(std::os::fd::OwnedFd::from(file));
+    let gbm = GbmDevice::new(fd).map_err(|x| e(&x))?;
+    // SAFETY: the GBM device outlives the display (the display holds a clone).
+    let display = unsafe { EGLDisplay::new(gbm.clone()) }.map_err(|x| e(&x))?;
+    let ctx = EGLContext::new(&display).map_err(|x| e(&x))?;
+    // SAFETY: a fresh context, current on this thread only.
+    let mut gles = unsafe { GlesRenderer::new(ctx) }.map_err(|x| e(&x))?;
+    let mut alloc = GbmAllocator::new(gbm, GbmBufferFlags::RENDERING);
+    let bo = alloc
+        .create_buffer(w as u32, h as u32, Fourcc::Argb8888, &[modifier])
+        .map_err(|x| e(&x))?;
+    if bo.format().modifier != modifier {
+        return Err(format!("GBM gave {:?}, not {modifier:?}", bo.format().modifier));
+    }
+    let mut dmabuf = bo.export().map_err(|x| e(&x))?;
+    {
+        let mut fb = gles.bind(&mut dmabuf).map_err(|x| e(&x))?;
+        let mut frame = gles
+            .render(&mut fb, (w, h).into(), Transform::Normal)
+            .map_err(|x| e(&x))?;
+        for &(x, y, rw, rh, c) in rects {
+            let ch = |s: u32| ((c >> s) & 255) as f32 / 255.0;
+            frame
+                .clear(
+                    Color32F::new(ch(16), ch(8), ch(0), ch(24)),
+                    &[Rectangle::new((x, y).into(), (rw, rh).into())],
+                )
+                .map_err(|x| e(&x))?;
+        }
+        let sync = frame.finish().map_err(|x| e(&x))?;
+        sync.wait().map_err(|x| e(&x))?;
+    }
+    Ok(dmabuf)
+}
+
+/// The `(x, y, w, h, argb)` clears of [`blocks`]`(w, h, nx, ny)`.
+pub fn block_rects(w: i32, h: i32, nx: i32, ny: i32) -> Vec<(i32, i32, i32, i32, u32)> {
+    let pal = palette((nx * ny) as usize);
+    let mut out = Vec::new();
+    for by in 0..ny {
+        for bx in 0..nx {
+            // The same edges as `blocks`: pixel x is in block x * nx / w.
+            let x0 = ceil_div(bx * w, nx);
+            let x1 = ceil_div((bx + 1) * w, nx);
+            let y0 = ceil_div(by * h, ny);
+            let y1 = ceil_div((by + 1) * h, ny);
+            out.push((x0, y0, x1 - x0, y1 - y0, pal[(by * nx + bx) as usize]));
+        }
+    }
+    out
+}
+
+/// `ceil(a / b)` for `a >= 0`, `b > 0`.
+pub fn ceil_div(a: i32, b: i32) -> i32 {
+    (a + b - 1) / b
+}

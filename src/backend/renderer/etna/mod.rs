@@ -3,9 +3,18 @@
 //! libdrm_etnaviv is loaded at runtime; a system without it, or without an
 //! etnaviv node exposing a 2D-only core, simply cannot create an [`EtnaRenderer`].
 
-use std::{collections::HashMap, marker::PhantomData, os::fd::OwnedFd, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    marker::PhantomData,
+    os::fd::OwnedFd,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 
 use drm_fourcc::DrmFourcc;
+use tracing::warn;
 
 #[cfg(feature = "wayland_frontend")]
 use wayland_server::protocol::wl_buffer;
@@ -33,14 +42,16 @@ mod cmd;
 mod device;
 mod fence;
 mod ffi;
+mod geom;
 mod regs;
 mod surface;
 
 pub use device::find_2d_device;
 pub use fence::SyncFileFence;
 
-use cmd::Tiling;
-use device::{Bo, Device};
+use cmd::{Blend, CmdBuf, Rect, Tiling};
+use device::{Bo, Device, STREAM_WORDS};
+use geom::{DrawPlan, plan_texture_draw};
 use surface::{MEM_STRIDE_ALIGN, PixFormat, Surface, check_size, validate_dmabuf};
 
 /// Error returned by the etnaviv 2D renderer
@@ -94,24 +105,48 @@ impl From<EtnaError> for SwapBuffersError {
 
 /// A texture of the etnaviv 2D renderer: an imported dmabuf or an uploaded memory buffer.
 #[derive(Debug, Clone)]
-pub struct EtnaTexture(Arc<Surface>);
+pub struct EtnaTexture {
+    surface: Arc<Surface>,
+    /// LINEAR copy of a tiled surface, for the stretch (which must not read tiled memory).
+    /// Shared by all clones of the texture.
+    shadow: Arc<Mutex<Option<Shadow>>>,
+}
+
+/// A de-tiled copy of a texture and the frame that last refreshed it.
+#[derive(Debug)]
+struct Shadow {
+    surface: Arc<Surface>,
+    frame: u64,
+}
+
+impl EtnaTexture {
+    fn new(surface: Surface) -> Self {
+        Self::from_arc(Arc::new(surface))
+    }
+
+    fn from_arc(surface: Arc<Surface>) -> Self {
+        EtnaTexture {
+            surface,
+            shadow: Arc::new(Mutex::new(None)),
+        }
+    }
+}
 
 impl Texture for EtnaTexture {
     fn width(&self) -> u32 {
-        self.0.width()
+        self.surface.width()
     }
     fn height(&self) -> u32 {
-        self.0.height()
+        self.surface.height()
     }
     fn format(&self) -> Option<Fourcc> {
-        Some(self.0.fourcc())
+        Some(self.surface.fourcc())
     }
 }
 
 /// A framebuffer of the etnaviv 2D renderer: a bound linear dmabuf.
 #[derive(Debug)]
 pub struct EtnaTarget<'a> {
-    #[allow(dead_code)] // drawn into by the frame from the next task on
     surface: Arc<Surface>,
     _dmabuf: PhantomData<&'a mut Dmabuf>,
 }
@@ -128,13 +163,95 @@ impl Texture for EtnaTarget<'_> {
     }
 }
 
-/// A frame of the etnaviv 2D renderer.
+/// Frame ids, unique per process: a texture's shadow records the frame that refreshed it.
+static NEXT_FRAME: AtomicU64 = AtomicU64::new(1);
+
+/// Colour `c` (premultiplied) as an `A8R8G8B8` word.
+fn color_argb(c: Color32F) -> u32 {
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    ch(c.a()) << 24 | ch(c.r()) << 16 | ch(c.g()) << 8 | ch(c.b())
+}
+
+fn to_rect(r: Rectangle<i32, Physical>) -> Rect {
+    Rect::new(r.loc.x, r.loc.y, r.size.w, r.size.h)
+}
+
+/// `rects` relative to `origin`, in target coordinates, clipped to `bounds`; empty ones dropped.
+fn absolute(
+    rects: &[Rectangle<i32, Physical>],
+    origin: Rectangle<i32, Physical>,
+    bounds: Rectangle<i32, Physical>,
+) -> Vec<Rectangle<i32, Physical>> {
+    rects
+        .iter()
+        .filter(|r| r.size.w > 0 && r.size.h > 0)
+        .filter_map(|r| Rectangle::new(r.loc + origin.loc, r.size).intersection(bounds))
+        .filter(|r| r.size.w > 0 && r.size.h > 0)
+        .collect()
+}
+
+/// A frame of the etnaviv 2D renderer. Ops are recorded into one command buffer and submitted
+/// by [`Frame::finish`] (or on drop).
 #[derive(Debug)]
 pub struct EtnaFrame<'frame, 'buffer> {
+    renderer: &'frame mut EtnaRenderer,
+    target: Arc<Surface>,
+    cmd: CmdBuf,
+    frame_id: u64,
     context_id: ContextId<EtnaTexture>,
     output_size: Size<i32, Physical>,
     transform: Transform,
+    finished: bool,
     _target: PhantomData<&'frame mut EtnaTarget<'buffer>>,
+}
+
+impl EtnaFrame<'_, '_> {
+    fn bounds(&self) -> Rectangle<i32, Physical> {
+        Rectangle::from_size((self.target.width() as i32, self.target.height() as i32).into())
+    }
+
+    /// The surface a stretch may read for `tex`: the texture itself if LINEAR, otherwise its
+    /// shadow, de-tiled by a bitblt the first time it is needed in this frame.
+    fn stretch_source(&mut self, tex: &EtnaTexture) -> Result<Arc<Surface>, EtnaError> {
+        let surface = &tex.surface;
+        if surface.tiling() == Tiling::Linear {
+            return Ok(surface.clone());
+        }
+        let mut shadow = tex.shadow.lock().unwrap_or_else(|e| e.into_inner());
+        if shadow.is_none() {
+            let s = self
+                .renderer
+                .new_mem_surface(surface.pix_format(), surface.width(), surface.height())?;
+            *shadow = Some(Shadow {
+                surface: Arc::new(s),
+                frame: 0,
+            });
+        }
+        let shadow = shadow.as_mut().expect("just set");
+        if shadow.frame != self.frame_id {
+            let dst = shadow.surface.desc(&mut self.cmd);
+            let src = surface.desc(&mut self.cmd);
+            let all = Rect::new(0, 0, surface.width() as i32, surface.height() as i32);
+            self.cmd.blit(&dst, &src, Blend::Copy, &[(all, all)]);
+            shadow.frame = self.frame_id;
+        }
+        Ok(shadow.surface.clone())
+    }
+
+    /// Submit everything recorded, split at op boundaries into streams that fit; the last
+    /// fence covers all of them (one pipe, in order).
+    fn submit(&mut self) -> Result<SyncPoint, EtnaError> {
+        self.finished = true;
+        let cmd = std::mem::take(&mut self.cmd);
+        if cmd.is_empty() {
+            return Ok(SyncPoint::signaled());
+        }
+        let mut last = None;
+        for range in cmd.split_ops(STREAM_WORDS as usize - 64) {
+            last = Some(self.renderer.device.submit(&cmd.slice(range))?);
+        }
+        Ok(last.map(SyncPoint::from).unwrap_or_default())
+    }
 }
 
 impl Frame for EtnaFrame<'_, '_> {
@@ -145,30 +262,112 @@ impl Frame for EtnaFrame<'_, '_> {
         self.context_id.clone()
     }
 
-    fn clear(&mut self, _color: Color32F, _at: &[Rectangle<i32, Physical>]) -> Result<(), EtnaError> {
-        Err(EtnaError::Unsupported("frame"))
+    fn clear(&mut self, color: Color32F, at: &[Rectangle<i32, Physical>]) -> Result<(), EtnaError> {
+        let rects: Vec<Rect> = at.iter().copied().map(to_rect).collect();
+        if rects.is_empty() {
+            return Ok(());
+        }
+        let dst = self.target.desc(&mut self.cmd);
+        self.cmd.clear(&dst, color_argb(color), &rects);
+        Ok(())
     }
 
     fn draw_solid(
         &mut self,
-        _dst: Rectangle<i32, Physical>,
-        _damage: &[Rectangle<i32, Physical>],
-        _color: Color32F,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        color: Color32F,
     ) -> Result<(), EtnaError> {
-        Err(EtnaError::Unsupported("frame"))
+        let Some(area) = dst.intersection(self.bounds()) else {
+            return Ok(());
+        };
+        let rects: Vec<Rect> = absolute(damage, dst, area).into_iter().map(to_rect).collect();
+        let argb = color_argb(color);
+        if rects.is_empty() || argb == 0 {
+            return Ok(());
+        }
+        let target = self.target.desc(&mut self.cmd);
+        if argb >> 24 == 0xff {
+            self.cmd.clear(&target, argb, &rects);
+            return Ok(());
+        }
+        let solid = self.renderer.solid_surface(argb)?;
+        let src = solid.desc(&mut self.cmd);
+        self.cmd.stretch(
+            &target,
+            &src,
+            Blend::Over { global_alpha: 255 },
+            Rect::new(0, 0, 1, 1),
+            to_rect(dst),
+            &rects,
+        );
+        Ok(())
     }
 
     fn render_texture_from_to(
         &mut self,
-        _texture: &EtnaTexture,
-        _src: Rectangle<f64, BufferCoord>,
-        _dst: Rectangle<i32, Physical>,
-        _damage: &[Rectangle<i32, Physical>],
-        _opaque_regions: &[Rectangle<i32, Physical>],
-        _src_transform: Transform,
-        _alpha: f32,
+        texture: &EtnaTexture,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        src_transform: Transform,
+        alpha: f32,
     ) -> Result<(), EtnaError> {
-        Err(EtnaError::Unsupported("frame"))
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if src_transform != Transform::Normal && !WARNED.swap(true, Ordering::Relaxed) {
+            warn!(
+                "etna: buffer transform {:?} not supported yet, drawing untransformed",
+                src_transform
+            );
+        }
+        let surface = texture.surface.clone();
+        let damage = absolute(damage, dst, self.bounds());
+        let opaque: Vec<_> = opaque_regions
+            .iter()
+            .map(|r| Rectangle::new(r.loc + dst.loc, r.size))
+            .collect();
+        let tex_size = (surface.width() as i32, surface.height() as i32).into();
+        match plan_texture_draw(src, tex_size, dst, &damage, &opaque, alpha, surface.has_alpha()) {
+            DrawPlan::Nothing => {}
+            DrawPlan::Unscaled { copy, blend, alpha } => {
+                let target = self.target.desc(&mut self.cmd);
+                let src = surface.desc(&mut self.cmd);
+                if !copy.is_empty() {
+                    self.cmd.blit(&target, &src, Blend::Copy, &copy);
+                }
+                if !blend.is_empty() {
+                    self.cmd
+                        .blit(&target, &src, Blend::Over { global_alpha: alpha }, &blend);
+                }
+            }
+            DrawPlan::Scaled {
+                src: src_rect,
+                dst: dst_rect,
+                copy_clips,
+                blend_clips,
+                alpha,
+            } => {
+                let source = self.stretch_source(texture)?;
+                let target = self.target.desc(&mut self.cmd);
+                let src = source.desc(&mut self.cmd);
+                if !copy_clips.is_empty() {
+                    self.cmd
+                        .stretch(&target, &src, Blend::Copy, src_rect, dst_rect, &copy_clips);
+                }
+                if !blend_clips.is_empty() {
+                    self.cmd.stretch(
+                        &target,
+                        &src,
+                        Blend::Over { global_alpha: alpha },
+                        src_rect,
+                        dst_rect,
+                        &blend_clips,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn transformation(&self) -> Transform {
@@ -183,8 +382,18 @@ impl Frame for EtnaFrame<'_, '_> {
         sync.wait().map_err(|_| EtnaError::Interrupted)
     }
 
-    fn finish(self) -> Result<SyncPoint, EtnaError> {
-        Err(EtnaError::Unsupported("frame"))
+    fn finish(mut self) -> Result<SyncPoint, EtnaError> {
+        self.submit()
+    }
+}
+
+impl Drop for EtnaFrame<'_, '_> {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Err(err) = self.submit()
+        {
+            warn!(?err, "etna: submitting a dropped frame failed");
+        }
     }
 }
 
@@ -198,10 +407,15 @@ pub struct EtnaRenderer {
     dmabuf_cache: HashMap<WeakDmabuf, EtnaTexture>,
     /// Bound render targets, dropped once the dmabuf is gone.
     target_cache: HashMap<WeakDmabuf, Arc<Surface>>,
+    /// 1×1 ARGB surfaces of translucent solid colours, most recently used first.
+    solid_cache: VecDeque<(u32, Arc<Surface>)>,
     upscale_filter: TextureFilter,
     downscale_filter: TextureFilter,
     debug_flags: DebugFlags,
 }
+
+/// Entries kept in [`EtnaRenderer::solid_cache`].
+const SOLID_CACHE_LEN: usize = 16;
 
 impl EtnaRenderer {
     /// Create a renderer on the first 2D-only core of the etnaviv render node `fd`
@@ -215,6 +429,7 @@ impl EtnaRenderer {
             context_id: ContextId::new(),
             dmabuf_cache: HashMap::new(),
             target_cache: HashMap::new(),
+            solid_cache: VecDeque::new(),
             upscale_filter: TextureFilter::Linear,
             downscale_filter: TextureFilter::Linear,
             debug_flags: DebugFlags::empty(),
@@ -229,6 +444,25 @@ impl EtnaRenderer {
     /// Formats this renderer can render into: ARGB8888 and XRGB8888, linear.
     pub fn render_formats(&self) -> FormatSet {
         surface::target_formats()
+    }
+
+    /// A 1×1 ARGB surface holding the premultiplied colour `argb`, from an LRU cache. A
+    /// surface is never rewritten, so frames still reading an evicted one stay correct.
+    fn solid_surface(&mut self, argb: u32) -> Result<Arc<Surface>, EtnaError> {
+        if let Some(i) = self.solid_cache.iter().position(|(c, _)| *c == argb) {
+            let entry = self.solid_cache.remove(i).expect("index from position");
+            let s = entry.1.clone();
+            self.solid_cache.push_front(entry);
+            return Ok(s);
+        }
+        let s = self.new_mem_surface(PixFormat::Argb8888, 1, 1)?;
+        let px = argb.to_le_bytes();
+        // SAFETY: `px` is a live 4-byte array.
+        unsafe { s.write_rects(px.as_ptr(), px.len(), 4, &[Rectangle::from_size((1, 1).into())])? };
+        let s = Arc::new(s);
+        self.solid_cache.push_front((argb, s.clone()));
+        self.solid_cache.truncate(SOLID_CACHE_LEN);
+        Ok(s)
     }
 
     /// Drop cache entries whose dmabuf no longer exists.
@@ -305,14 +539,27 @@ impl Renderer for EtnaRenderer {
 
     fn render<'frame, 'buffer>(
         &'frame mut self,
-        _framebuffer: &'frame mut EtnaTarget<'buffer>,
-        _output_size: Size<i32, Physical>,
-        _dst_transform: Transform,
+        framebuffer: &'frame mut EtnaTarget<'buffer>,
+        output_size: Size<i32, Physical>,
+        dst_transform: Transform,
     ) -> Result<EtnaFrame<'frame, 'buffer>, EtnaError>
     where
         'buffer: 'frame,
     {
-        Err(EtnaError::Unsupported("render"))
+        if dst_transform != Transform::Normal {
+            return Err(EtnaError::Unsupported("output transform"));
+        }
+        Ok(EtnaFrame {
+            context_id: self.context_id.clone(),
+            target: framebuffer.surface.clone(),
+            cmd: CmdBuf::default(),
+            frame_id: NEXT_FRAME.fetch_add(1, Ordering::Relaxed),
+            output_size,
+            transform: dst_transform,
+            finished: false,
+            renderer: self,
+            _target: PhantomData,
+        })
     }
 
     fn wait(&mut self, sync: &SyncPoint) -> Result<(), EtnaError> {
@@ -345,7 +592,7 @@ impl ImportDma for EtnaRenderer {
             return Ok(tex.clone());
         }
         let (format, tiling) = validate_dmabuf(dmabuf)?;
-        let tex = EtnaTexture(Arc::new(self.import_surface(dmabuf, format, tiling)?));
+        let tex = EtnaTexture::new(self.import_surface(dmabuf, format, tiling)?);
         self.dmabuf_cache.insert(dmabuf.weak(), tex.clone());
         Ok(tex)
     }
@@ -377,7 +624,7 @@ impl ImportMem for EtnaRenderer {
                 &[Rectangle::from_size(size)],
             )?
         };
-        Ok(EtnaTexture(Arc::new(surface)))
+        Ok(EtnaTexture::new(surface))
     }
 
     fn update_memory(
@@ -386,7 +633,7 @@ impl ImportMem for EtnaRenderer {
         data: &[u8],
         region: Rectangle<i32, BufferCoord>,
     ) -> Result<(), EtnaError> {
-        let surface = &texture.0;
+        let surface = &texture.surface;
         let bounds = Rectangle::<i32, BufferCoord>::from_size(
             (surface.width() as i32, surface.height() as i32).into(),
         );
@@ -452,7 +699,7 @@ impl ImportMemWl for EtnaRenderer {
             let offset = data.offset as usize;
             // SAFETY: smithay's shm handler keeps `ptr..ptr + len` mapped for the closure.
             unsafe { surface.write_rects(ptr.add(offset), len - offset, data.stride as usize, rects)? };
-            Ok(EtnaTexture(surface))
+            Ok(EtnaTexture::from_arc(surface))
         })
         .map_err(|_| EtnaError::Unsupported("shm buffer not accessible"))?
     }
@@ -490,6 +737,9 @@ pub mod test_support {
     pub use super::cmd::{CmdBuf, GL_FLUSH_CACHE, GL_FLUSH_CACHE_PE2D};
     pub use super::device::{Bo, Device, PREP_READ, PREP_WRITE, find_2d_device};
 
+    /// Most words one `Device::submit` takes.
+    pub const MAX_SUBMIT_WORDS: usize = super::device::MAX_SUBMIT_WORDS;
+
     /// Number of live entries in the renderer's bind-target cache.
     pub fn target_cache_len(r: &super::EtnaRenderer) -> usize {
         r.target_cache.len()
@@ -497,7 +747,7 @@ pub mod test_support {
 
     /// The pixels of a linear texture, row by row, after waiting for the GPU.
     pub fn read_texture(tex: &super::EtnaTexture) -> Result<Vec<u32>, super::EtnaError> {
-        tex.0.read_linear()
+        tex.surface.read_linear()
     }
 
     /// Number of live entries in the renderer's dmabuf import cache.
