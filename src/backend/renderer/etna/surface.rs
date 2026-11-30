@@ -276,8 +276,35 @@ impl Surface {
 
     /// Read a linear surface back as `width * height` pixels (for the device tests).
     pub(crate) fn read_linear(&self) -> Result<Vec<u32>, EtnaError> {
+        let all = Rectangle::from_size((self.width as i32, self.height as i32).into());
+        Ok(self
+            .read_region(all)?
+            .chunks_exact(BPP as usize)
+            .map(|p| u32::from_le_bytes(p.try_into().expect("4-byte chunk")))
+            .collect())
+    }
+
+    /// Copy `region` of a linear surface out, row by row with no padding
+    /// (`region.w * region.h * 4` bytes), after waiting for the GPU's last write to the BO.
+    /// `region` must lie inside the surface.
+    pub(crate) fn read_region(&self, region: Rectangle<i32, BufferCoord>) -> Result<Vec<u8>, EtnaError> {
         if self.desc_tmpl.tiling != Tiling::Linear {
             return Err(EtnaError::Unsupported("reading a tiled surface"));
+        }
+        let bounds = Rectangle::<i32, BufferCoord>::from_size((self.width as i32, self.height as i32).into());
+        if region.size.w < 0 || region.size.h < 0 || !bounds.contains_rect(region) {
+            return Err(EtnaError::BadLayout("region outside the surface"));
+        }
+        let bpp = BPP as usize;
+        let (x, y, w, h) = (
+            region.loc.x as usize,
+            region.loc.y as usize,
+            region.size.w as usize,
+            region.size.h as usize,
+        );
+        let mut out = vec![0u8; w * h * bpp];
+        if out.is_empty() {
+            return Ok(out);
         }
         let src = self.bo.map();
         if src.is_null() {
@@ -285,11 +312,15 @@ impl Surface {
         }
         self.bo.cpu_prep(PREP_READ)?;
         let (offset, stride) = (self.desc_tmpl.offset as usize, self.desc_tmpl.stride as usize);
-        let mut out = Vec::with_capacity((self.width * self.height) as usize);
-        for y in 0..self.height as usize {
-            for x in 0..self.width as usize {
-                // SAFETY: inside the surface, which `check_fits` placed inside the BO mapping.
-                out.push(unsafe { (src.add(offset + y * stride + x * 4) as *const u32).read_unaligned() });
+        for (row, dst) in out.chunks_exact_mut(w * bpp).enumerate() {
+            // SAFETY: the region lies inside the surface, which `check_fits` placed inside the
+            // BO mapping; `dst` is `w * bpp` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.add(offset + (y + row) * stride + x * bpp),
+                    dst.as_mut_ptr(),
+                    w * bpp,
+                );
             }
         }
         self.bo.cpu_fini();

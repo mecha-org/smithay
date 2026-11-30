@@ -783,3 +783,252 @@ mod frame {
         assert_close(&one, &many, 0, "split submit vs one op per frame");
     }
 }
+
+/// Offscreen buffers, memory export and 1:1 blits (screen capture).
+mod capture {
+    use smithay::{
+        backend::{
+            allocator::Fourcc,
+            renderer::{
+                Bind, Blit, Color32F, ExportMem, Frame, ImportMem, Offscreen, Renderer, Texture,
+                TextureFilter, TextureMapping,
+                etna::{EtnaBuffer, EtnaError, EtnaRenderer},
+            },
+        },
+        utils::{Buffer as BufferCoord, Physical, Rectangle, Transform},
+    };
+
+    use super::{etna_util, skip};
+    use etna_util::{Img, assert_close};
+
+    fn prect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    fn brect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, BufferCoord> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    fn color(argb: u32) -> Color32F {
+        let ch = |s: u32| ((argb >> s) & 255) as f32 / 255.0;
+        Color32F::new(ch(16), ch(8), ch(0), ch(24))
+    }
+
+    fn pixels(bytes: &[u8], w: usize, h: usize) -> Img {
+        assert_eq!(bytes.len(), w * h * 4, "mapping is tight");
+        let px = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        Img { w, h, px }
+    }
+
+    /// An opaque image whose every pixel is distinct.
+    fn unique(w: usize, h: usize) -> Img {
+        Img::new(w, h, |x, y| 0xff00_0000 | (x as u32) << 12 | y as u32)
+    }
+
+    /// An offscreen ARGB buffer holding `img`, drawn by the GPU (not yet waited for).
+    fn offscreen_with(r: &mut EtnaRenderer, img: &Img) -> EtnaBuffer {
+        let mut buf: EtnaBuffer =
+            Offscreen::<EtnaBuffer>::create_buffer(r, Fourcc::Argb8888, (img.w as i32, img.h as i32).into())
+                .unwrap();
+        let tex = r
+            .import_memory(
+                &img.bytes(),
+                Fourcc::Argb8888,
+                (img.w as i32, img.h as i32).into(),
+                false,
+            )
+            .unwrap();
+        let (w, h) = (img.w as i32, img.h as i32);
+        {
+            let mut fb = r.bind(&mut buf).unwrap();
+            let mut f = r.render(&mut fb, (w, h).into(), Transform::Normal).unwrap();
+            f.render_texture_from_to(
+                &tex,
+                Rectangle::from_size((w as f64, h as f64).into()),
+                prect(0, 0, w, h),
+                &[prect(0, 0, w, h)],
+                &[prect(0, 0, w, h)],
+                Transform::Normal,
+                1.0,
+            )
+            .unwrap();
+            let _not_waited = f.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn offscreen_clear_then_copy_framebuffer() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (w, h) = (97, 61);
+        let mut buf: EtnaBuffer =
+            Offscreen::<EtnaBuffer>::create_buffer(&mut r, Fourcc::Argb8888, (w, h).into()).unwrap();
+        assert_eq!(
+            (buf.width(), buf.height(), buf.format()),
+            (97, 61, Some(Fourcc::Argb8888))
+        );
+        let rects = [
+            (0, 0, 97, 61, 0xff10_2030u32),
+            (5, 7, 40, 30, 0xff33_6699),
+            (30, 20, 67, 41, 0x8040_2010),
+        ];
+        let fb = {
+            let mut fb = r.bind(&mut buf).unwrap();
+            let mut f = r.render(&mut fb, (w, h).into(), Transform::Normal).unwrap();
+            for &(x, y, rw, rh, c) in &rects {
+                f.clear(color(c), &[prect(x, y, rw, rh)]).unwrap();
+            }
+            // Not waited for: copy_framebuffer must wait for the GPU itself.
+            let _not_waited = f.finish().unwrap();
+            fb
+        };
+        let mapping = r
+            .copy_framebuffer(&fb, brect(0, 0, w, h), Fourcc::Argb8888)
+            .unwrap();
+        assert!(!mapping.flipped());
+        assert_eq!(
+            (
+                mapping.width(),
+                mapping.height(),
+                TextureMapping::format(&mapping)
+            ),
+            (97, 61, Fourcc::Argb8888)
+        );
+        let got = pixels(r.map_texture(&mapping).unwrap(), w as usize, h as usize);
+        let want = Img::new(w as usize, h as usize, |x, y| {
+            let (x, y) = (x as i32, y as i32);
+            rects
+                .iter()
+                .rev()
+                .find(|&&(rx, ry, rw, rh, _)| x >= rx && y >= ry && x < rx + rw && y < ry + rh)
+                .unwrap()
+                .4
+        });
+        assert_close(&got, &want, 0, "offscreen clear");
+        assert!(matches!(
+            r.copy_framebuffer(&fb, brect(0, 0, w, h), Fourcc::Xrgb8888),
+            Err(EtnaError::UnsupportedFormat(Fourcc::Xrgb8888))
+        ));
+        assert!(matches!(
+            Offscreen::<EtnaBuffer>::create_buffer(&mut r, Fourcc::Nv12, (16, 16).into()),
+            Err(EtnaError::UnsupportedFormat(Fourcc::Nv12))
+        ));
+    }
+
+    #[test]
+    fn copy_framebuffer_region_is_tight() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let img = unique(97, 61);
+        let mut buf = offscreen_with(&mut r, &img);
+        let fb = r.bind(&mut buf).unwrap();
+        let (x0, y0, w, h) = (10, 5, 20, 7);
+        let mapping = r
+            .copy_framebuffer(&fb, brect(x0, y0, w, h), Fourcc::Argb8888)
+            .unwrap();
+        assert_eq!((mapping.width(), mapping.height()), (20, 7));
+        let bytes = r.map_texture(&mapping).unwrap();
+        assert_eq!(bytes.len(), 20 * 7 * 4);
+        let got = pixels(bytes, w as usize, h as usize);
+        let want = Img::new(w as usize, h as usize, |x, y| {
+            img.get(x + x0 as usize, y + y0 as usize)
+        });
+        assert_close(&got, &want, 0, "region");
+        // A region outside the framebuffer is an error, not a partial read.
+        assert!(
+            r.copy_framebuffer(&fb, brect(90, 0, 20, 7), Fourcc::Argb8888)
+                .is_err()
+        );
+        assert!(
+            r.copy_framebuffer(&fb, brect(-1, 0, 20, 7), Fourcc::Argb8888)
+                .is_err()
+        );
+
+        // copy_texture reads LINEAR textures the same way.
+        let tex = r
+            .import_memory(&img.bytes(), Fourcc::Argb8888, (97, 61).into(), false)
+            .unwrap();
+        assert!(r.can_read_texture(&tex).unwrap());
+        let mapping = r
+            .copy_texture(&tex, brect(x0, y0, w, h), Fourcc::Argb8888)
+            .unwrap();
+        assert_close(
+            &pixels(r.map_texture(&mapping).unwrap(), 20, 7),
+            &want,
+            0,
+            "copy_texture",
+        );
+        assert!(matches!(
+            r.copy_texture(&tex, brect(x0, y0, w, h), Fourcc::Xrgb8888),
+            Err(EtnaError::UnsupportedFormat(_))
+        ));
+    }
+
+    #[test]
+    fn scaled_blit_is_rejected() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut a = offscreen_with(&mut r, &unique(64, 64));
+        let mut b = offscreen_with(&mut r, &unique(64, 64));
+        let fa = r.bind(&mut a).unwrap();
+        let mut fb = r.bind(&mut b).unwrap();
+        assert!(matches!(
+            r.blit(
+                &fa,
+                &mut fb,
+                prect(0, 0, 10, 10),
+                prect(0, 0, 20, 20),
+                TextureFilter::Linear
+            ),
+            Err(EtnaError::Unsupported("scaled blit"))
+        ));
+    }
+
+    #[cfg(feature = "backend_gbm")]
+    #[test]
+    fn blit_between_dmabufs_1to1() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        const SENTINEL: u32 = 0x5a3c_1e0f;
+        let (w, h) = (211usize, 133usize);
+        let img = unique(w, h);
+        let mut a = etna_util::gbm_dmabuf(Fourcc::Argb8888, w as u32, h as u32).unwrap();
+        etna_util::write_dmabuf(&a, &img);
+        let mut b = etna_util::gbm_dmabuf(Fourcc::Argb8888, w as u32, h as u32).unwrap();
+        etna_util::write_dmabuf(&b, &Img::filled(w, h, SENTINEL));
+        let (src, dst) = ((5, 7, 100, 60), (40, 30, 100, 60));
+        let (sync, mapping) = {
+            let fa = r.bind(&mut a).unwrap();
+            let mut fb = r.bind(&mut b).unwrap();
+            let sync = r
+                .blit(
+                    &fa,
+                    &mut fb,
+                    prect(src.0, src.1, src.2, src.3),
+                    prect(dst.0, dst.1, dst.2, dst.3),
+                    TextureFilter::Nearest,
+                )
+                .unwrap();
+            // Not waited for: the readback waits for the blit itself.
+            let mapping = r
+                .copy_framebuffer(&fb, brect(0, 0, w as i32, h as i32), Fourcc::Argb8888)
+                .unwrap();
+            (sync, mapping)
+        };
+        let mut want = Img::filled(w, h, SENTINEL);
+        want.blend_from(&img, false, src, (dst.0, dst.1), 255, false);
+        let mapped = pixels(r.map_texture(&mapping).unwrap(), w, h);
+        assert_close(&mapped, &want, 0, "blit via copy_framebuffer");
+        sync.wait().unwrap();
+        assert_close(&etna_util::read_dmabuf(&b), &want, 0, "blit via dmabuf");
+        assert_close(&etna_util::read_dmabuf(&a), &img, 0, "blit source untouched");
+    }
+}

@@ -31,8 +31,8 @@ use crate::{
         },
         drm::DrmNode,
         renderer::{
-            Bind, Color32F, ContextId, DebugFlags, Frame, ImportDma, ImportMem, Renderer, RendererSuper,
-            Texture, TextureFilter, sync::SyncPoint,
+            Bind, Blit, Color32F, ContextId, DebugFlags, ExportMem, Frame, ImportDma, ImportMem, Offscreen,
+            Renderer, RendererSuper, Texture, TextureFilter, TextureMapping, sync::SyncPoint,
         },
     },
     utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform},
@@ -728,6 +728,162 @@ impl Bind<Dmabuf> for EtnaRenderer {
 
     fn supported_formats(&self) -> Option<FormatSet> {
         Some(surface::target_formats())
+    }
+}
+
+/// An offscreen render buffer of the etnaviv 2D renderer: an owned LINEAR BO, rows aligned to
+/// 64 bytes. Clones share the buffer.
+#[derive(Debug, Clone)]
+pub struct EtnaBuffer(Arc<Surface>);
+
+impl Texture for EtnaBuffer {
+    fn width(&self) -> u32 {
+        self.0.width()
+    }
+    fn height(&self) -> u32 {
+        self.0.height()
+    }
+    fn format(&self) -> Option<Fourcc> {
+        Some(self.0.fourcc())
+    }
+}
+
+/// Pixels copied out of a framebuffer or texture.
+#[derive(Debug)]
+pub struct EtnaMapping {
+    /// The surface the pixels came from; held so the mapping keeps its buffer alive.
+    #[allow(dead_code)]
+    surface: Arc<Surface>,
+    region: Rectangle<i32, BufferCoord>,
+    format: DrmFourcc,
+    data: Vec<u8>,
+}
+
+impl Texture for EtnaMapping {
+    fn width(&self) -> u32 {
+        self.region.size.w as u32
+    }
+    fn height(&self) -> u32 {
+        self.region.size.h as u32
+    }
+    fn format(&self) -> Option<Fourcc> {
+        Some(self.format)
+    }
+}
+
+impl TextureMapping for EtnaMapping {
+    fn flipped(&self) -> bool {
+        false
+    }
+}
+
+impl Offscreen<EtnaBuffer> for EtnaRenderer {
+    /// A LINEAR ARGB8888 or XRGB8888 buffer, rows aligned to 64 bytes. Contents are undefined.
+    fn create_buffer(
+        &mut self,
+        format: Fourcc,
+        size: Size<i32, BufferCoord>,
+    ) -> Result<EtnaBuffer, EtnaError> {
+        let pix = PixFormat::from_fourcc(format).ok_or(EtnaError::UnsupportedFormat(format))?;
+        let (w, h) = check_size(size.w, size.h)?;
+        Ok(EtnaBuffer(Arc::new(self.new_mem_surface(pix, w, h)?)))
+    }
+}
+
+impl Bind<EtnaBuffer> for EtnaRenderer {
+    fn bind<'a>(&mut self, buffer: &'a mut EtnaBuffer) -> Result<EtnaTarget<'a>, EtnaError> {
+        Ok(EtnaTarget {
+            surface: buffer.0.clone(),
+            _dmabuf: PhantomData,
+        })
+    }
+
+    fn supported_formats(&self) -> Option<FormatSet> {
+        Some(surface::target_formats())
+    }
+}
+
+/// `region` of the LINEAR `surface` in its own format, after the GPU's last write to it.
+fn export(
+    surface: &Arc<Surface>,
+    region: Rectangle<i32, BufferCoord>,
+    format: Fourcc,
+) -> Result<EtnaMapping, EtnaError> {
+    if format != surface.fourcc() {
+        return Err(EtnaError::UnsupportedFormat(format));
+    }
+    let data = surface.read_region(region)?;
+    Ok(EtnaMapping {
+        surface: surface.clone(),
+        region,
+        format,
+        data,
+    })
+}
+
+impl ExportMem for EtnaRenderer {
+    type TextureMapping = EtnaMapping;
+
+    /// Copies `region` out on the CPU; `format` must be the framebuffer's own format.
+    fn copy_framebuffer(
+        &mut self,
+        target: &EtnaTarget<'_>,
+        region: Rectangle<i32, BufferCoord>,
+        format: Fourcc,
+    ) -> Result<EtnaMapping, EtnaError> {
+        export(&target.surface, region, format)
+    }
+
+    /// Copies `region` out on the CPU; LINEAR textures only, in their own format.
+    fn copy_texture(
+        &mut self,
+        texture: &EtnaTexture,
+        region: Rectangle<i32, BufferCoord>,
+        format: Fourcc,
+    ) -> Result<EtnaMapping, EtnaError> {
+        if texture.surface.tiling() != Tiling::Linear {
+            return Err(EtnaError::Unsupported("reading a tiled texture"));
+        }
+        export(&texture.surface, region, format)
+    }
+
+    fn can_read_texture(&mut self, texture: &EtnaTexture) -> Result<bool, EtnaError> {
+        Ok(texture.surface.tiling() == Tiling::Linear)
+    }
+
+    fn map_texture<'a>(&mut self, mapping: &'a EtnaMapping) -> Result<&'a [u8], EtnaError> {
+        Ok(&mapping.data)
+    }
+}
+
+impl Blit for EtnaRenderer {
+    /// A 1:1 copy, submitted at once; `src` and `dst` are clipped to their framebuffers.
+    /// Scaling (`src.size != dst.size`) is not supported, so `filter` is unused.
+    fn blit(
+        &mut self,
+        from: &EtnaTarget<'_>,
+        to: &mut EtnaTarget<'_>,
+        src: Rectangle<i32, Physical>,
+        dst: Rectangle<i32, Physical>,
+        _filter: TextureFilter,
+    ) -> Result<SyncPoint, EtnaError> {
+        if src.size != dst.size {
+            return Err(EtnaError::Unsupported("scaled blit"));
+        }
+        if Arc::ptr_eq(&from.surface, &to.surface) {
+            return Err(EtnaError::Unsupported("blit within one framebuffer"));
+        }
+        if src.size.w <= 0 || src.size.h <= 0 {
+            return Ok(SyncPoint::signaled());
+        }
+        let mut cmd = CmdBuf::default();
+        let d = to.surface.desc(&mut cmd);
+        let s = from.surface.desc(&mut cmd);
+        cmd.blit(&d, &s, Blend::Copy, &[(to_rect(src), to_rect(dst))]);
+        if cmd.is_empty() {
+            return Ok(SyncPoint::signaled());
+        }
+        Ok(SyncPoint::from(self.device.submit(&cmd)?))
     }
 }
 
