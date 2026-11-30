@@ -345,3 +345,66 @@ pub fn block_rects(w: i32, h: i32, nx: i32, ny: i32) -> Vec<(i32, i32, i32, i32,
 pub fn ceil_div(a: i32, b: i32) -> i32 {
     (a + b - 1) / b
 }
+
+/// Positions of `n` destination samples along one axis, as the video rasterizer computes them:
+/// 16.16 `pos = origin + i·step − 0x8000` (with `origin`/`step` as `CmdBuf::filter` programs
+/// them), integer index `pos >> 16` and the phase truncated to its top 5 fraction bits.
+/// `hw_positions` in `g2d-probe/src/img.c`.
+fn hw_positions(x0: f64, w: f64, n: i32) -> Vec<(i32, f64)> {
+    let step = (w * 65536.0 / n as f64).round() as i64;
+    let origin = ((x0 + 0.5 * w / n as f64) * 65536.0).round() as i64;
+    (0..n as i64)
+        .map(|i| {
+            let pos = origin + i * step - 0x8000;
+            ((pos >> 16) as i32, ((pos & 0xffff) >> 11) as f64 / 32.0)
+        })
+        .collect()
+}
+
+/// `lerp_px`: per channel `a·(1 − f) + b·f`, rounded and clamped to 8 bits.
+fn lerp_px(a: u32, b: u32, f: f64) -> u32 {
+    let mut o = 0;
+    for s in (0..32).step_by(8) {
+        let v = ((a >> s) & 255) as f64 * (1.0 - f) + ((b >> s) & 255) as f64 * f;
+        o |= (v.round().clamp(0.0, 255.0) as u32) << s;
+    }
+    o
+}
+
+/// `ref_scale_bilinear_hw`: what the GC520L's one-pass 3-tap bilinear filter blit writes when
+/// `src_rect` (fractional, in source pixels) of `src` is scaled to `dst_w`×`dst_h`, with reads
+/// clamped to the whole `src` (`VR_SOURCE_IMAGE` = the surface). Vertical pass first, into an
+/// 8-bit intermediate row, then horizontal. Ported exactly from `g2d-probe/src/img.c`, which
+/// phase 0 matched on hardware within 2–3 levels. For an XRGB source, pass the image with its
+/// alpha already forced to 0xff (as the probe's `src_px` does).
+pub fn ref_scale_bilinear_hw(src: &Img, src_rect: (f64, f64, f64, f64), dst_w: i32, dst_h: i32) -> Img {
+    let (sx, sy, sw, sh) = src_rect;
+    let (w, h) = (src.w as i32, src.h as i32);
+    let src_px = |x: i32, y: i32| src.get(x.clamp(0, w - 1) as usize, y.clamp(0, h - 1) as usize);
+    let vertical = sh != dst_h as f64 || sy != sy.floor();
+    let ys: Vec<(i32, f64)> = if vertical {
+        hw_positions(sy, sh, dst_h)
+    } else {
+        (0..dst_h).map(|j| (sy as i32 + j, 0.0)).collect()
+    };
+    let xs = hw_positions(sx, sw, dst_w);
+    let mut out = Img::filled(dst_w as usize, dst_h as usize, 0);
+    for (j, &(yi, yf)) in ys.iter().enumerate() {
+        let row: Vec<u32> = (0..w)
+            .map(|x| lerp_px(src_px(x, yi), src_px(x, yi + 1), yf))
+            .collect();
+        for (i, &(xi, xf)) in xs.iter().enumerate() {
+            let a = row[xi.clamp(0, w - 1) as usize];
+            let b = row[(xi + 1).clamp(0, w - 1) as usize];
+            out.put(i, j, lerp_px(a, b, xf));
+        }
+    }
+    out
+}
+
+/// The fade blend (`ref_blend` with blending on): premultiplied OVER of all of `src`, scaled by
+/// `global_alpha / 255`, onto `dst` at `at`, clipped to `dst`.
+pub fn ref_over_premul_alpha(dst: &mut Img, src: &Img, at: (i32, i32), global_alpha: u8) {
+    let whole = (0, 0, src.w as i32, src.h as i32);
+    dst.blend_from(src, false, whole, at, global_alpha, true);
+}

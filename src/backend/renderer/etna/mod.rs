@@ -42,6 +42,7 @@ mod cmd;
 mod device;
 mod fence;
 mod ffi;
+mod filter;
 mod geom;
 mod regs;
 mod surface;

@@ -21,7 +21,7 @@ use smithay::{
     utils::Rectangle,
 };
 
-use etna_util::skip;
+use etna_util::{Img, skip};
 
 #[test]
 fn probe_finds_gc520l_core() {
@@ -1137,4 +1137,60 @@ mod capture {
         assert_close(&etna_util::read_dmabuf(&b), &want, 0, "blit via dmabuf");
         assert_close(&etna_util::read_dmabuf(&a), &img, 0, "blit source untouched");
     }
+}
+
+// --- the hardware sampling model (host-only, no 2D core needed) -----------------------------
+
+#[test]
+fn ref_hw_identity_is_exact() {
+    let img = Img::new(7, 5, |x, y| {
+        0x8000_0000 | (x as u32 * 37) << 16 | (y as u32 * 51) << 8 | (x * y) as u32 * 11
+    });
+    // 1:1 with an integer origin samples whole pixels at phase 0: the input comes back.
+    assert_eq!(
+        etna_util::ref_scale_bilinear_hw(&img, (0.0, 0.0, 7.0, 5.0), 7, 5),
+        img
+    );
+    let crop = Img::new(4, 3, |x, y| img.get(x + 2, y + 1));
+    assert_eq!(
+        etna_util::ref_scale_bilinear_hw(&img, (2.0, 1.0, 4.0, 3.0), 4, 3),
+        crop
+    );
+}
+
+#[test]
+fn ref_hw_truncates_phase() {
+    let grey = |v: u32| 0xff00_0000 | v << 16 | v << 8 | v;
+    // A 3-px ramp scaled ×3: step round(65536/3) = 21845, origin round(65536/6) = 10923, so
+    // pos_i = 21845·(i − 1). The phase keeps its top 5 bits: (pos & 0xffff) >> 11, over 32.
+    //   i: 0     1  2      3      4      5      6      7      8
+    //   x: -1    0  0      0      0      1      1      1      2
+    //   f: 21/32 0  10/32  21/32  31/32  10/32  21/32  31/32  10/32
+    // Ideal bilinear would give 33, 67, 100, 133, 167 at i = 2..6; the truncated phase is
+    // 31.25, 65.625, 96.875, 131.25, 165.625 (rounded), with x clamped at both ends.
+    let want = [0, 0, 31, 66, 97, 131, 166, 197, 200].map(grey);
+    let ramp = [0, 100, 200].map(grey);
+    let row = Img::new(3, 1, |x, _| ramp[x]);
+    let got = etna_util::ref_scale_bilinear_hw(&row, (0.0, 0.0, 3.0, 1.0), 9, 1);
+    assert_eq!(got.px, want);
+    // The same along y, through the vertical pass.
+    let col = Img::new(1, 3, |_, y| ramp[y]);
+    let got = etna_util::ref_scale_bilinear_hw(&col, (0.0, 0.0, 1.0, 3.0), 1, 9);
+    assert_eq!(got.px, want);
+}
+
+#[test]
+fn ref_hw_fade_blend_is_premultiplied_over() {
+    let mut dst = Img::filled(3, 2, 0xff20_4060);
+    let src = Img::filled(2, 1, 0x8040_0000);
+    etna_util::ref_over_premul_alpha(&mut dst, &src, (1, 1), 128);
+    assert_eq!(dst.get(0, 0), 0xff20_4060);
+    assert_eq!(dst.get(0, 1), 0xff20_4060);
+    // k = 128/255, inv = 1 − (128/255)·k: a = 128k + 255·inv, r = 64k + 32·inv, ...
+    let k = 128.0 / 255.0;
+    let inv = 1.0 - 128.0 / 255.0 * k;
+    let ch = |s: f64, d: f64| (s * k + d * inv).round() as u32;
+    let want = ch(128.0, 255.0) << 24 | ch(64.0, 32.0) << 16 | ch(0.0, 64.0) << 8 | ch(0.0, 96.0);
+    assert_eq!(dst.get(1, 1), want);
+    assert_eq!(dst.get(2, 1), want);
 }

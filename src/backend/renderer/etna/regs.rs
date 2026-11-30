@@ -1,7 +1,8 @@
 //! Vivante register and command-stream definitions, generated from the rnndb headers in
 //! Weston's etnaviv renderer (common, cmdstream, state, state_2d); copied from the etna spike.
 //! `VIVS_DE_TILE_CONFIG` (0x1328) and `VIVS_DE_BW_CONFIG` (0x12f0) match
-//! `g2d-probe/src/hw/regs_extra.h` (rnndb state_2d.xml).
+//! `g2d-probe/src/hw/regs_extra.h` (rnndb state_2d.xml). The `VIVS_DE_HORI_FILTER_KERNEL(i)` and
+//! `VIVS_DE_VERTI_FILTER_KERNEL(i)` array addresses come from `g2d-probe/src/hw/state_2d.xml.h`.
 #![allow(
     dead_code,
     non_snake_case,
@@ -2126,6 +2127,9 @@ pub const fn VIVS_DE_FILTER_KERNEL_COEFFICIENT1(x: u32) -> u32 {
 }
 pub const VIVS_DE_INDEX_COLOR_TABLE__ESIZE: u32 = 0x00000004;
 pub const VIVS_DE_INDEX_COLOR_TABLE__LEN: u32 = 0x00000100;
+pub const fn VIVS_DE_HORI_FILTER_KERNEL(i0: u32) -> u32 {
+    0x00002800 + 0x4 * i0
+}
 pub const VIVS_DE_HORI_FILTER_KERNEL__ESIZE: u32 = 0x00000004;
 pub const VIVS_DE_HORI_FILTER_KERNEL__LEN: u32 = 0x00000080;
 pub const VIVS_DE_HORI_FILTER_KERNEL_COEFFICIENT0__MASK: u32 = 0x0000ffff;
@@ -2137,6 +2141,9 @@ pub const VIVS_DE_HORI_FILTER_KERNEL_COEFFICIENT1__MASK: u32 = 0xffff0000;
 pub const VIVS_DE_HORI_FILTER_KERNEL_COEFFICIENT1__SHIFT: u32 = 0x00000010;
 pub const fn VIVS_DE_HORI_FILTER_KERNEL_COEFFICIENT1(x: u32) -> u32 {
     (x << VIVS_DE_HORI_FILTER_KERNEL_COEFFICIENT1__SHIFT) & VIVS_DE_HORI_FILTER_KERNEL_COEFFICIENT1__MASK
+}
+pub const fn VIVS_DE_VERTI_FILTER_KERNEL(i0: u32) -> u32 {
+    0x00002a00 + 0x4 * i0
 }
 pub const VIVS_DE_VERTI_FILTER_KERNEL__ESIZE: u32 = 0x00000004;
 pub const VIVS_DE_VERTI_FILTER_KERNEL__LEN: u32 = 0x00000080;

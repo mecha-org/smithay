@@ -7,6 +7,7 @@
 use std::{ops::Range, sync::Arc};
 
 use super::device::Bo;
+use super::filter::{bilinear_kernel_3tap, vr_axis};
 use super::regs::*;
 
 pub use super::regs::{
@@ -287,6 +288,98 @@ impl CmdBuf {
         }
     }
 
+    /// One-pass 3-tap bilinear filter blit of `src_rect` (in source pixels, fractional) of a
+    /// LINEAR `src` onto `dst_rect` of `dst`, writing only inside `windows`.
+    ///
+    /// The video rasterizer has no clip, so damage is drawn as target windows: each window is
+    /// intersected with `dst_rect` and the target, empty ones are dropped and every other one is
+    /// one VR kick whose source origin is the whole rect's advanced by whole steps (so window
+    /// seams sample exactly as a single window would). Destination pixel `dst_rect.x + i`
+    /// samples `src_rect.x + (i + 0.5)·step − 0.5` (GL centre sampling, see [`vr_axis`]); reads
+    /// clamp to `src_bounds` (`VR_SOURCE_IMAGE`, normally the whole source surface, never past
+    /// it).
+    ///
+    /// Phase 0 (Q2, Q3): only 3 taps (1 and 9 hang the core), and never from a tiled or
+    /// super-tiled source (that MMU-faults the core): such a call is a bug and emits nothing.
+    /// After `cs_filter_blit_windows`' one-pass branch in cs2d.
+    // Not drawn by the Frame yet: it replaces `stretch` for textures in the next step.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn filter(
+        &mut self,
+        dst: &SurfDesc,
+        src: &SurfDesc,
+        blend: Blend,
+        src_rect: (f64, f64, f64, f64),
+        dst_rect: Rect,
+        src_bounds: Rect,
+        windows: &[Rect],
+    ) {
+        debug_assert_eq!(
+            src.tiling,
+            Tiling::Linear,
+            "filter from a tiled source faults the core; de-tile it first"
+        );
+        if src.tiling != Tiling::Linear {
+            return;
+        }
+        let (sx, sy, sw, sh) = src_rect;
+        if !(sx.is_finite() && sy.is_finite() && sw.is_finite() && sh.is_finite()) || sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+        let Some(bounds) = src_bounds.intersect(&src.bounds()) else {
+            return;
+        };
+        let Some(vis) = dst_rect.intersect(&dst.bounds()) else {
+            return;
+        };
+        let windows: Vec<Rect> = windows.iter().filter_map(|w| w.intersect(&vis)).collect();
+        if windows.is_empty() {
+            return;
+        }
+        let h = vr_axis(sx, sw, dst_rect.w);
+        let v = vr_axis(sy, sh, dst_rect.h);
+        let kernel = bilinear_kernel_3tap();
+
+        for chunk in windows.chunks(OP_RECTS_MAX) {
+            // One pass, 3 taps, block walker on auto (all BW_CONFIG bits 0); both persist across
+            // submits and processes, so every op sets them, and the HORI/VERTI kernel tables.
+            self.state(
+                VIVS_DE_VR_CONFIG_EX,
+                VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_AUTO | VIVS_DE_VR_CONFIG_EX_FILTER_TAP(3),
+            );
+            self.state(VIVS_DE_BW_CONFIG, 0);
+            self.load_state(VIVS_DE_HORI_FILTER_KERNEL(0), &kernel);
+            self.load_state(VIVS_DE_VERTI_FILTER_KERNEL(0), &kernel);
+            self.dst_block(dst, VIVS_DE_DEST_CONFIG_COMMAND_ONE_PASS_FILTER_BLT);
+            self.vr_src_block(src);
+            self.blend_block(blend, src.has_alpha);
+            self.state(VIVS_DE_STRETCH_FACTOR_LOW, VIVS_DE_STRETCH_FACTOR_LOW_X(h.step));
+            self.state(VIVS_DE_STRETCH_FACTOR_HIGH, VIVS_DE_STRETCH_FACTOR_HIGH_Y(v.step));
+            let (l, t) = (bounds.x as u32, bounds.y as u32);
+            let (r, b) = ((bounds.x + bounds.w) as u32, (bounds.y + bounds.h) as u32);
+            self.state(
+                VIVS_DE_VR_SOURCE_IMAGE_LOW,
+                VIVS_DE_VR_SOURCE_IMAGE_LOW_LEFT(l) | VIVS_DE_VR_SOURCE_IMAGE_LOW_TOP(t),
+            );
+            self.state(
+                VIVS_DE_VR_SOURCE_IMAGE_HIGH,
+                VIVS_DE_VR_SOURCE_IMAGE_HIGH_RIGHT(r) | VIVS_DE_VR_SOURCE_IMAGE_HIGH_BOTTOM(b),
+            );
+            for w in chunk {
+                // Windows lie inside dst_rect, so the offsets are >= 0; 16.16 wraps like cs2d's.
+                let ox = h
+                    .origin
+                    .wrapping_add(((w.x - dst_rect.x) as u32).wrapping_mul(h.step));
+                let oy = v
+                    .origin
+                    .wrapping_add(((w.y - dst_rect.y) as u32).wrapping_mul(v.step));
+                self.vr_kick(ox, oy, w);
+            }
+            self.finish_op();
+        }
+    }
+
     /// Word ranges of at most `max_words` each, cut only at op boundaries, covering every word
     /// once. A single op longer than `max_words` gets a range of its own.
     pub(crate) fn split_ops(&self, max_words: usize) -> Vec<Range<usize>> {
@@ -448,6 +541,49 @@ impl CmdBuf {
             Tiling::Linear | Tiling::Tiled => VIVS_DE_SRC_EX_CONFIG_SUPER_TILED_DISABLE,
         };
         self.state(VIVS_DE_SRC_EX_CONFIG, super_tiled);
+    }
+
+    /// cs2d `vr_src`: the VR reads address, stride and config only (not `SRC_ORIGIN`/`SIZE`,
+    /// which it replaces with its own registers). LINEAR only (see [`Self::filter`]).
+    fn vr_src_block(&mut self, src: &SurfDesc) {
+        debug_assert!(src.stride.is_multiple_of(4) && src.offset.is_multiple_of(4));
+        debug_assert!(
+            src.stride <= VIVS_DE_SRC_STRIDE_STRIDE__MASK,
+            "stride above 18 bits"
+        );
+        self.reloc(VIVS_DE_SRC_ADDRESS, src.bo, src.offset, false);
+        self.state(VIVS_DE_SRC_STRIDE, src.stride);
+        self.state(
+            VIVS_DE_SRC_ROTATION_CONFIG,
+            VIVS_DE_SRC_ROTATION_CONFIG_ROTATION_DISABLE,
+        );
+        self.state(
+            VIVS_DE_SRC_CONFIG,
+            VIVS_DE_SRC_CONFIG_PE10_SOURCE_FORMAT(src.format & 0xf)
+                | VIVS_DE_SRC_CONFIG_LOCATION_MEMORY
+                | VIVS_DE_SRC_CONFIG_PACK_PACKED8
+                | VIVS_DE_SRC_CONFIG_SWIZZLE(DE_SWIZZLE_ARGB)
+                | VIVS_DE_SRC_CONFIG_SOURCE_FORMAT(src.format)
+                | VIVS_DE_SRC_CONFIG_TILED_DISABLE,
+        );
+        self.state(VIVS_DE_SRC_EX_CONFIG, VIVS_DE_SRC_EX_CONFIG_SUPER_TILED_DISABLE);
+    }
+
+    /// cs2d `vr_kick`: one VR draw of target window `w`, its first pixel sampling `(ox, oy)`.
+    fn vr_kick(&mut self, ox: u32, oy: u32, w: &Rect) {
+        debug_assert!(!w.is_empty() && w.x >= 0 && w.y >= 0);
+        let (x, y, x2, y2) = (w.x as u32, w.y as u32, (w.x + w.w) as u32, (w.y + w.h) as u32);
+        self.state(VIVS_DE_VR_SOURCE_ORIGIN_LOW, VIVS_DE_VR_SOURCE_ORIGIN_LOW_X(ox));
+        self.state(VIVS_DE_VR_SOURCE_ORIGIN_HIGH, VIVS_DE_VR_SOURCE_ORIGIN_HIGH_Y(oy));
+        self.state(
+            VIVS_DE_VR_TARGET_WINDOW_LOW,
+            VIVS_DE_VR_TARGET_WINDOW_LOW_LEFT(x) | VIVS_DE_VR_TARGET_WINDOW_LOW_TOP(y),
+        );
+        self.state(
+            VIVS_DE_VR_TARGET_WINDOW_HIGH,
+            VIVS_DE_VR_TARGET_WINDOW_HIGH_RIGHT(x2) | VIVS_DE_VR_TARGET_WINDOW_HIGH_BOTTOM(y2),
+        );
+        self.state(VIVS_DE_VR_CONFIG, VIVS_DE_VR_CONFIG_START_ONE_PASS_BLIT);
     }
 
     /// Source origin and size of the next draw.
@@ -1101,5 +1237,378 @@ mod tests {
         assert!(c.op_ends.iter().all(|e| e.is_multiple_of(2)));
         // `decode` checks that every header sits on an even word and every pad word is 0.
         decode(&c.words, 0);
+    }
+
+    // --- one-pass filter blit ---------------------------------------------------------------
+
+    const ONE_PASS_TAP3: u32 =
+        VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_AUTO | VIVS_DE_VR_CONFIG_EX_FILTER_TAP(3);
+
+    fn xy(x: u32, y: u32) -> u32 {
+        x | y << 16
+    }
+
+    /// The values of every LOAD_STATE that starts at `addr`.
+    fn loads_at(cmds: &[Cmd], addr: u32) -> Vec<Vec<u32>> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Cmd::State { addr: a, values, .. } if *a == addr => Some(values.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Writes to `VR_CONFIG`, i.e. VR kicks.
+    fn kicks(cmds: &[Cmd]) -> Vec<u32> {
+        writes(cmds, VIVS_DE_VR_CONFIG)
+    }
+
+    #[test]
+    fn filter_emits_one_pass_three_taps() {
+        let mut c = CmdBuf::new_for_test();
+        let (d, s) = (dst(), src(Tiling::Linear));
+        // 64x64 -> 32x32: step 2.0, origin 0 + 0.5 * 2 = 1.0.
+        c.filter(
+            &d,
+            &s,
+            Blend::Copy,
+            (0.0, 0.0, 64.0, 64.0),
+            Rect::new(0, 0, 32, 32),
+            s.bounds(),
+            &[Rect::new(0, 0, 32, 32)],
+        );
+        assert_eq!(c.op_ends, vec![c.words.len()]);
+        let cmds = decode_op(&c, 0);
+        assert_eq!(writes(&cmds, VIVS_DE_VR_CONFIG_EX), vec![ONE_PASS_TAP3]);
+        assert_eq!(writes(&cmds, VIVS_DE_BW_CONFIG), vec![0]);
+        assert_eq!(kicks(&cmds), vec![VIVS_DE_VR_CONFIG_START_ONE_PASS_BLIT]);
+        assert_eq!(
+            writes(&cmds, VIVS_DE_DEST_CONFIG)
+                .iter()
+                .map(|v| v & VIVS_DE_DEST_CONFIG_COMMAND__MASK)
+                .collect::<Vec<_>>(),
+            vec![VIVS_DE_DEST_CONFIG_COMMAND_ONE_PASS_FILTER_BLT]
+        );
+        let kernel = bilinear_kernel_3tap().to_vec();
+        assert_eq!(
+            loads_at(&cmds, VIVS_DE_HORI_FILTER_KERNEL(0)),
+            vec![kernel.clone()]
+        );
+        assert_eq!(loads_at(&cmds, VIVS_DE_VERTI_FILTER_KERNEL(0)), vec![kernel]);
+        assert_eq!(writes(&cmds, VIVS_DE_STRETCH_FACTOR_LOW), vec![0x20000]);
+        assert_eq!(writes(&cmds, VIVS_DE_STRETCH_FACTOR_HIGH), vec![0x20000]);
+        assert_eq!(writes(&cmds, VIVS_DE_VR_SOURCE_ORIGIN_LOW), vec![0x10000]);
+        assert_eq!(writes(&cmds, VIVS_DE_VR_SOURCE_ORIGIN_HIGH), vec![0x10000]);
+        assert_eq!(writes(&cmds, VIVS_DE_VR_TARGET_WINDOW_LOW), vec![xy(0, 0)]);
+        assert_eq!(writes(&cmds, VIVS_DE_VR_TARGET_WINDOW_HIGH), vec![xy(32, 32)]);
+        // A LINEAR VR source: no tiling bits, no rotation; no DRAW_2D (the VR kick draws).
+        let src_cfg = last_write(&cmds, VIVS_DE_SRC_CONFIG);
+        assert_eq!(src_cfg & VIVS_DE_SRC_CONFIG_TILED__MASK, 0);
+        assert_eq!(
+            src_cfg & VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__MASK,
+            VIVS_DE_SRC_CONFIG_SOURCE_FORMAT(DE_FORMAT_A8R8G8B8)
+        );
+        assert_eq!(
+            src_cfg & VIVS_DE_SRC_CONFIG_PE10_SOURCE_FORMAT__MASK,
+            DE_FORMAT_A8R8G8B8 & 0xf
+        );
+        assert_eq!(last_write(&cmds, VIVS_DE_SRC_EX_CONFIG), 0);
+        assert_eq!(last_write(&cmds, VIVS_DE_SRC_ROTATION_CONFIG), 0);
+        assert!(draw_counts(&cmds).is_empty());
+        // The full per-op state of the other ops, ending in the PE2D flush.
+        assert_eq!(writes(&cmds, VIVS_DE_TILE_CONFIG), vec![2]);
+        assert_eq!(writes(&cmds, VIVS_DE_ALPHA_CONTROL).len(), 1);
+        assert_eq!(writes(&cmds, VIVS_DE_COLOR_MULTIPLY_MODES).len(), 1);
+        assert!(matches!(
+            cmds.last(),
+            Some(Cmd::State {
+                addr: VIVS_GL_FLUSH_CACHE,
+                ..
+            })
+        ));
+        // Source read, target written.
+        assert_eq!(
+            c.relocs
+                .iter()
+                .map(|r| (r.bo, r.offset, r.write))
+                .collect::<Vec<_>>(),
+            vec![(d.bo, d.offset, true), (s.bo, s.offset, false)]
+        );
+    }
+
+    #[test]
+    fn filter_never_emits_tap_1_or_9() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::Linear);
+        let mut filters = 0;
+        for i in 0..12 {
+            let r = Rect::new(i, i, 8, 8);
+            match i % 4 {
+                0 => c.clear(&dst(), i as u32, &[r]),
+                1 => c.blit(&dst(), &src(Tiling::SuperTiled), Blend::Copy, &[(r, r)]),
+                2 => c.stretch(
+                    &dst(),
+                    &s,
+                    Blend::Over { global_alpha: 99 },
+                    Rect::new(0, 0, 8, 8),
+                    Rect::new(0, 0, 40, 40),
+                    &[r],
+                ),
+                _ => {
+                    let blend = if i == 3 {
+                        Blend::Copy
+                    } else {
+                        Blend::Over { global_alpha: 77 }
+                    };
+                    // Thumbnail, 1:1 and upscale.
+                    let src_w = [64.0, 17.0, 5.5][i as usize / 4];
+                    c.filter(
+                        &dst(),
+                        &s,
+                        blend,
+                        (0.25, 1.0, src_w, src_w),
+                        Rect::new(0, 0, 17, 17),
+                        s.bounds(),
+                        &[r],
+                    );
+                    filters += 1;
+                }
+            }
+        }
+        assert_eq!(c.op_ends.len(), 12);
+        let cmds = decode(&c.words, 0);
+        let cfg = writes(&cmds, VIVS_DE_VR_CONFIG_EX);
+        assert_eq!(cfg.len(), filters);
+        assert!(cfg.iter().all(|&v| v == ONE_PASS_TAP3), "{cfg:x?}");
+        assert!(
+            kicks(&cmds)
+                .iter()
+                .all(|&v| v == VIVS_DE_VR_CONFIG_START_ONE_PASS_BLIT)
+        );
+        assert!(c.words.len().is_multiple_of(2));
+        assert!(c.op_ends.iter().all(|e| e.is_multiple_of(2)));
+    }
+
+    #[test]
+    fn filter_one_kick_per_nonempty_window() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::Linear);
+        // 32x16 of the source onto 64x32 at (10, 10): step 0.5, origin 4.0 + 0.25.
+        let dst_rect = Rect::new(10, 10, 64, 32);
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            (4.0, 6.0, 32.0, 16.0),
+            dst_rect,
+            s.bounds(),
+            &[
+                Rect::new(0, 0, 20, 20),     // -> (10, 10, 10, 10)
+                Rect::new(200, 200, 5, 5),   // outside the target
+                Rect::new(30, 30, 0, 10),    // empty
+                Rect::new(80, 10, 10, 10),   // inside the target, outside dst_rect
+                Rect::new(40, 30, 100, 100), // -> (40, 30, 34, 12)
+                Rect::new(-5, 45, 200, 3),   // outside dst_rect (y 10..42)
+                Rect::new(-5, 41, 200, 3),   // -> (10, 41, 64, 1)
+            ],
+        );
+        assert_eq!(c.op_ends.len(), 1);
+        let cmds = decode(&c.words, 0);
+        assert_eq!(kicks(&cmds).len(), 3);
+        assert_eq!(
+            writes(&cmds, VIVS_DE_VR_TARGET_WINDOW_LOW),
+            vec![xy(10, 10), xy(40, 30), xy(10, 41)]
+        );
+        assert_eq!(
+            writes(&cmds, VIVS_DE_VR_TARGET_WINDOW_HIGH),
+            vec![xy(20, 20), xy(74, 42), xy(74, 42)]
+        );
+        // Each window's origin is the full rect's origin advanced by whole steps, so seams
+        // between windows sample exactly as one window would.
+        let (ox, oy) = (((4.0 + 0.25) * 65536.0) as u32, ((6.0 + 0.25) * 65536.0) as u32);
+        assert_eq!(
+            writes(&cmds, VIVS_DE_VR_SOURCE_ORIGIN_LOW),
+            vec![ox, ox + 30 * 0x8000, ox]
+        );
+        assert_eq!(
+            writes(&cmds, VIVS_DE_VR_SOURCE_ORIGIN_HIGH),
+            vec![oy, oy + 20 * 0x8000, oy + 31 * 0x8000]
+        );
+
+        // A dst rect sticking out of the top-left of the target starts the kick at the edge,
+        // with the origin moved on by the skipped destination pixels.
+        let mut c = CmdBuf::new_for_test();
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            (0.0, 0.0, 64.0, 64.0),
+            Rect::new(-10, -4, 128, 128),
+            s.bounds(),
+            &[Rect::new(-50, -50, 500, 500)],
+        );
+        let cmds = decode(&c.words, 0);
+        assert_eq!(writes(&cmds, VIVS_DE_VR_TARGET_WINDOW_LOW), vec![xy(0, 0)]);
+        assert_eq!(writes(&cmds, VIVS_DE_VR_TARGET_WINDOW_HIGH), vec![xy(100, 80)]);
+        assert_eq!(
+            writes(&cmds, VIVS_DE_VR_SOURCE_ORIGIN_LOW),
+            vec![0x4000 + 10 * 0x8000]
+        );
+        assert_eq!(
+            writes(&cmds, VIVS_DE_VR_SOURCE_ORIGIN_HIGH),
+            vec![0x4000 + 4 * 0x8000]
+        );
+
+        // No visible window, empty dst rect or empty source rect: nothing at all.
+        let mut c = CmdBuf::new_for_test();
+        let full = (0.0, 0.0, 64.0, 64.0);
+        let w = [Rect::new(0, 0, 100, 80)];
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            full,
+            Rect::new(0, 0, 32, 32),
+            s.bounds(),
+            &[],
+        );
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            full,
+            Rect::new(0, 0, 0, 32),
+            s.bounds(),
+            &w,
+        );
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            full,
+            Rect::new(100, 0, 9, 9),
+            s.bounds(),
+            &w,
+        );
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            (0.0, 0.0, 0.0, 64.0),
+            w[0],
+            s.bounds(),
+            &w,
+        );
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            (0.0, 0.0, 64.0, f64::NAN),
+            w[0],
+            s.bounds(),
+            &w,
+        );
+        c.filter(&dst(), &s, Blend::Copy, full, w[0], Rect::new(64, 0, 4, 4), &w);
+        assert!(c.words.is_empty() && c.op_ends.is_empty() && c.relocs.is_empty());
+    }
+
+    #[test]
+    fn filter_reemits_blend_after_fade() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::Linear);
+        let args = ((0.0, 0.0, 64.0, 64.0), Rect::new(0, 0, 50, 50), s.bounds());
+        let w = [Rect::new(0, 0, 50, 50)];
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Over { global_alpha: 64 },
+            args.0,
+            args.1,
+            args.2,
+            &w,
+        );
+        c.filter(&dst(), &s, Blend::Copy, args.0, args.1, args.2, &w);
+        assert_eq!(c.op_ends.len(), 2);
+
+        let fade = decode_op(&c, 0);
+        assert_eq!(
+            last_write(&fade, VIVS_DE_ALPHA_CONTROL),
+            VIVS_DE_ALPHA_CONTROL_ENABLE_ON
+        );
+        assert_eq!(last_write(&fade, VIVS_DE_GLOBAL_SRC_COLOR), 64 << 24);
+        assert_eq!(
+            last_write(&fade, VIVS_DE_COLOR_MULTIPLY_MODES),
+            VIVS_DE_COLOR_MULTIPLY_MODES_SRC_GLOBAL_PREMULTIPLY_ALPHA
+        );
+        assert_eq!(
+            last_write(&fade, VIVS_DE_ALPHA_MODES),
+            VIVS_DE_ALPHA_MODES_GLOBAL_SRC_ALPHA_MODE_SCALED
+                | VIVS_DE_ALPHA_MODES_SRC_BLENDING_MODE(DE_BLENDMODE_ONE)
+                | VIVS_DE_ALPHA_MODES_DST_BLENDING_MODE(DE_BLENDMODE_INVERSED)
+        );
+
+        let copy = decode_op(&c, 1);
+        assert_eq!(last_write(&copy, VIVS_DE_COLOR_MULTIPLY_MODES), 0);
+        assert_eq!(
+            last_write(&copy, VIVS_DE_ALPHA_CONTROL),
+            VIVS_DE_ALPHA_CONTROL_ENABLE_OFF
+        );
+        // And the filter-specific state is re-emitted by the second op too.
+        assert_eq!(writes(&copy, VIVS_DE_VR_CONFIG_EX), vec![ONE_PASS_TAP3]);
+        assert_eq!(writes(&copy, VIVS_DE_BW_CONFIG), vec![0]);
+        assert_eq!(loads_at(&copy, VIVS_DE_HORI_FILTER_KERNEL(0)).len(), 1);
+        assert_eq!(loads_at(&copy, VIVS_DE_VERTI_FILTER_KERNEL(0)).len(), 1);
+    }
+
+    #[test]
+    fn filter_programs_source_bounds() {
+        let bounds = |b: Rect| {
+            let mut c = CmdBuf::new_for_test();
+            let s = src(Tiling::Linear);
+            c.filter(
+                &dst(),
+                &s,
+                Blend::Copy,
+                (4.0, 4.0, 20.0, 20.0),
+                Rect::new(0, 0, 40, 40),
+                b,
+                &[Rect::new(0, 0, 40, 40)],
+            );
+            let cmds = decode(&c.words, 0);
+            (
+                writes(&cmds, VIVS_DE_VR_SOURCE_IMAGE_LOW),
+                writes(&cmds, VIVS_DE_VR_SOURCE_IMAGE_HIGH),
+            )
+        };
+        assert_eq!(
+            bounds(Rect::new(2, 3, 40, 50)),
+            (vec![xy(2, 3)], vec![xy(42, 53)])
+        );
+        assert_eq!(
+            bounds(Rect::new(0, 0, 64, 64)),
+            (vec![xy(0, 0)], vec![xy(64, 64)])
+        );
+        // Never past the surface, whatever the caller asks for.
+        assert_eq!(
+            bounds(Rect::new(-4, 10, 100, 100)),
+            (vec![xy(0, 10)], vec![xy(64, 64)])
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "tiled source")]
+    fn filter_from_tiled_source_panics_in_debug() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::SuperTiled);
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            (0.0, 0.0, 64.0, 64.0),
+            Rect::new(0, 0, 32, 32),
+            s.bounds(),
+            &[Rect::new(0, 0, 32, 32)],
+        );
     }
 }
