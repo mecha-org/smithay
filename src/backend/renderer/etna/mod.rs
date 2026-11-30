@@ -911,6 +911,76 @@ pub mod test_support {
     pub fn dmabuf_cache_len(r: &super::EtnaRenderer) -> usize {
         r.dmabuf_cache.len()
     }
+
+    /// A LINEAR ARGB8888 surface for raw [`CmdBuf`] device tests.
+    #[derive(Debug, Clone, Copy)]
+    pub struct TestSurf(super::cmd::SurfDesc);
+
+    /// `bo` as a `w`×`h` LINEAR ARGB8888 surface, stride `w * 4`, at offset 0.
+    pub fn linear_argb(cmd: &mut CmdBuf, bo: &std::sync::Arc<Bo>, w: u32, h: u32) -> TestSurf {
+        TestSurf(super::cmd::SurfDesc {
+            bo: cmd.add_bo(bo),
+            offset: 0,
+            stride: w * 4,
+            width: w,
+            height: h,
+            format: super::regs::DE_FORMAT_A8R8G8B8,
+            tiling: super::cmd::Tiling::Linear,
+            has_alpha: true,
+        })
+    }
+
+    fn blend(global_alpha: Option<u8>) -> super::cmd::Blend {
+        match global_alpha {
+            None => super::cmd::Blend::Copy,
+            Some(global_alpha) => super::cmd::Blend::Over { global_alpha },
+        }
+    }
+
+    fn rect((x, y, w, h): (i32, i32, i32, i32)) -> super::cmd::Rect {
+        super::cmd::Rect::new(x, y, w, h)
+    }
+
+    /// `CmdBuf::filter` with the whole source as clamp bounds; `None` copies, `Some(a)` blends
+    /// with global alpha `a`.
+    pub fn filter(
+        cmd: &mut CmdBuf,
+        dst: &TestSurf,
+        src: &TestSurf,
+        global_alpha: Option<u8>,
+        src_rect: (f64, f64, f64, f64),
+        dst_rect: (i32, i32, i32, i32),
+        windows: &[(i32, i32, i32, i32)],
+    ) {
+        let bounds = super::cmd::Rect::new(0, 0, src.0.width as i32, src.0.height as i32);
+        let windows: Vec<_> = windows.iter().copied().map(rect).collect();
+        cmd.filter(
+            &dst.0,
+            &src.0,
+            blend(global_alpha),
+            src_rect,
+            rect(dst_rect),
+            bounds,
+            &windows,
+        );
+    }
+
+    /// `CmdBuf::blit` of one `(src rect, dst rect)` pair.
+    pub fn blit(
+        cmd: &mut CmdBuf,
+        dst: &TestSurf,
+        src: &TestSurf,
+        global_alpha: Option<u8>,
+        src_rect: (i32, i32, i32, i32),
+        dst_rect: (i32, i32, i32, i32),
+    ) {
+        cmd.blit(
+            &dst.0,
+            &src.0,
+            blend(global_alpha),
+            &[(rect(src_rect), rect(dst_rect))],
+        );
+    }
 }
 
 #[cfg(test)]

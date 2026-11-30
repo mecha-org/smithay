@@ -301,6 +301,7 @@ impl CmdBuf {
     ///
     /// Phase 0 (Q2, Q3): only 3 taps (1 and 9 hang the core), and never from a tiled or
     /// super-tiled source (that MMU-faults the core): such a call is a bug and emits nothing.
+    /// Each op ends with cs2d's full stall barrier ([`Self::finish_vr_op`]).
     /// After `cs_filter_blit_windows`' one-pass branch in cs2d.
     // Not drawn by the Frame yet: it replaces `stretch` for textures in the next step.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -376,7 +377,7 @@ impl CmdBuf {
                     .wrapping_add(((w.y - dst_rect.y) as u32).wrapping_mul(v.step));
                 self.vr_kick(ox, oy, w);
             }
-            self.finish_op();
+            self.finish_vr_op();
         }
     }
 
@@ -671,6 +672,25 @@ impl CmdBuf {
         self.state(VIVS_GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_PE2D);
         self.end_op();
     }
+
+    /// End a video-rasterizer op with cs2d's full `cs_barrier`: three writes to state 0x4, the
+    /// PE2D flush, then SEMAPHORE and STALL FE→PE, and mark the boundary. Every VR pass phase 0
+    /// ran on hardware had this stall after it (`vr_pass`); Q4's no-barrier result covered only
+    /// DRAW_2D chains, not a VR kick followed by the next op's state loads.
+    fn finish_vr_op(&mut self) {
+        // Weston MR !1622 / the spike: writes to state 0x4 before the flush.
+        for _ in 0..3 {
+            self.state(1 << 2, 0);
+        }
+        self.state(VIVS_GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_PE2D);
+        self.state(
+            VIVS_GL_SEMAPHORE_TOKEN,
+            VIVS_GL_SEMAPHORE_TOKEN_FROM(SYNC_RECIPIENT_FE) | VIVS_GL_SEMAPHORE_TOKEN_TO(SYNC_RECIPIENT_PE),
+        );
+        self.push(VIV_FE_STALL_HEADER_OP_STALL);
+        self.push(VIV_FE_STALL_TOKEN_FROM(SYNC_RECIPIENT_FE) | VIV_FE_STALL_TOKEN_TO(SYNC_RECIPIENT_PE));
+        self.end_op();
+    }
 }
 
 /// 16.16 source step per destination pixel, endpoint to endpoint (spike / Weston MR convention).
@@ -715,6 +735,9 @@ mod tests {
         Draw {
             rects: Vec<(u32, u32)>,
         },
+        Stall {
+            token: u32,
+        },
     }
 
     /// Decode a stream (or an op-aligned slice of it); panics on anything malformed.
@@ -755,6 +778,10 @@ mod tests {
                     out.push(Cmd::Draw { rects });
                     i += 2 + 2 * n;
                 }
+                9 => {
+                    out.push(Cmd::Stall { token: words[i + 1] });
+                    i += 2;
+                }
                 op => panic!("unknown opcode {op} at word {}", base + i),
             }
         }
@@ -782,7 +809,7 @@ mod tests {
                     .filter(|(k, _)| *a + 4 * *k as u32 == addr)
                     .map(|(_, v)| *v)
                     .collect(),
-                Cmd::Draw { .. } => Vec::new(),
+                Cmd::Draw { .. } | Cmd::Stall { .. } => Vec::new(),
             })
             .collect()
     }
@@ -1315,17 +1342,12 @@ mod tests {
         assert_eq!(last_write(&cmds, VIVS_DE_SRC_EX_CONFIG), 0);
         assert_eq!(last_write(&cmds, VIVS_DE_SRC_ROTATION_CONFIG), 0);
         assert!(draw_counts(&cmds).is_empty());
-        // The full per-op state of the other ops, ending in the PE2D flush.
+        // The full per-op state of the other ops, ending in the PE2D flush and the stall.
         assert_eq!(writes(&cmds, VIVS_DE_TILE_CONFIG), vec![2]);
         assert_eq!(writes(&cmds, VIVS_DE_ALPHA_CONTROL).len(), 1);
         assert_eq!(writes(&cmds, VIVS_DE_COLOR_MULTIPLY_MODES).len(), 1);
-        assert!(matches!(
-            cmds.last(),
-            Some(Cmd::State {
-                addr: VIVS_GL_FLUSH_CACHE,
-                ..
-            })
-        ));
+        assert_eq!(writes(&cmds, VIVS_GL_FLUSH_CACHE), vec![VIVS_GL_FLUSH_CACHE_PE2D]);
+        assert!(matches!(cmds.last(), Some(Cmd::Stall { .. })));
         // Source read, target written.
         assert_eq!(
             c.relocs
@@ -1593,6 +1615,94 @@ mod tests {
             bounds(Rect::new(-4, 10, 100, 100)),
             (vec![xy(0, 10)], vec![xy(64, 64)])
         );
+    }
+
+    /// cs2d `cs_barrier` as words: three writes to state 0x4, the PE2D flush, SEMAPHORE FE→PE
+    /// and STALL FE→PE.
+    fn cs2d_barrier_words() -> Vec<u32> {
+        let ls = |addr: u32| {
+            VIV_FE_LOAD_STATE_HEADER_OP_LOAD_STATE
+                | VIV_FE_LOAD_STATE_HEADER_COUNT(1)
+                | VIV_FE_LOAD_STATE_HEADER_OFFSET(addr >> 2)
+        };
+        let token =
+            VIVS_GL_SEMAPHORE_TOKEN_FROM(SYNC_RECIPIENT_FE) | VIVS_GL_SEMAPHORE_TOKEN_TO(SYNC_RECIPIENT_PE);
+        vec![
+            ls(4),
+            0,
+            ls(4),
+            0,
+            ls(4),
+            0,
+            ls(VIVS_GL_FLUSH_CACHE),
+            VIVS_GL_FLUSH_CACHE_PE2D,
+            ls(VIVS_GL_SEMAPHORE_TOKEN),
+            token,
+            VIV_FE_STALL_HEADER_OP_STALL,
+            VIV_FE_STALL_TOKEN_FROM(SYNC_RECIPIENT_FE) | VIV_FE_STALL_TOKEN_TO(SYNC_RECIPIENT_PE),
+        ]
+    }
+
+    #[test]
+    fn filter_op_ends_with_cs2d_barrier() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::Linear);
+        let w = [Rect::new(0, 0, 48, 48)];
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Copy,
+            (0.0, 0.0, 64.0, 64.0),
+            w[0],
+            s.bounds(),
+            &w,
+        );
+        c.blit(&dst(), &s, Blend::Over { global_alpha: 200 }, &[(R, R)]);
+        c.filter(
+            &dst(),
+            &s,
+            Blend::Over { global_alpha: 90 },
+            (1.5, 2.0, 20.0, 20.0),
+            w[0],
+            s.bounds(),
+            &w,
+        );
+        c.clear(&dst(), 0, &[R]);
+        assert_eq!(c.op_ends.len(), 4);
+        let barrier = cs2d_barrier_words();
+        for op in [0, 2] {
+            let r = op_range(&c, op);
+            assert!(c.words[r.clone()].ends_with(&barrier), "filter op {op}");
+            // Exactly one stall, at the very end: nothing after the kicks but the barrier.
+            let cmds = decode_op(&c, op);
+            let stalls: Vec<u32> = cmds
+                .iter()
+                .filter_map(|c| match c {
+                    Cmd::Stall { token } => Some(*token),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(*barrier.last().unwrap(), stalls[0]);
+            assert_eq!(stalls.len(), 1);
+            assert_eq!(writes(&cmds, 4), vec![0, 0, 0], "filter op {op}");
+        }
+        // Blit and clear ops keep the plain PE2D flush, no stall.
+        for op in [1, 3] {
+            let r = op_range(&c, op);
+            let words = &c.words[r];
+            let flush = [
+                VIV_FE_LOAD_STATE_HEADER_OP_LOAD_STATE
+                    | VIV_FE_LOAD_STATE_HEADER_COUNT(1)
+                    | VIV_FE_LOAD_STATE_HEADER_OFFSET(VIVS_GL_FLUSH_CACHE >> 2),
+                VIVS_GL_FLUSH_CACHE_PE2D,
+            ];
+            assert!(words.ends_with(&flush), "op {op}");
+            let cmds = decode_op(&c, op);
+            assert!(!cmds.iter().any(|c| matches!(c, Cmd::Stall { .. })), "op {op}");
+            assert!(writes(&cmds, 4).is_empty(), "op {op}");
+        }
+        // The barrier keeps the stream 64-bit aligned.
+        assert!(c.op_ends.iter().all(|e| e.is_multiple_of(2)));
     }
 
     #[test]

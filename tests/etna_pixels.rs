@@ -1139,12 +1139,87 @@ mod capture {
     }
 }
 
+/// Upload `img` into a new BO sized for it.
+fn bo_with(dev: &Device, img: &Img) -> std::sync::Arc<Bo> {
+    let bytes = img.bytes();
+    let bo = Bo::new(dev, bytes.len() as u32).unwrap();
+    bo.cpu_prep(PREP_WRITE).unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), bo.map(), bytes.len()) };
+    bo.cpu_fini();
+    std::sync::Arc::new(bo)
+}
+
+/// Read a `w`×`h` LINEAR ARGB8888 BO back.
+fn read_bo(bo: &Bo, w: usize, h: usize) -> Img {
+    bo.cpu_prep(PREP_READ).unwrap();
+    let px = unsafe { std::slice::from_raw_parts(bo.map() as *const u32, w * h) }.to_vec();
+    bo.cpu_fini();
+    Img { w, h, px }
+}
+
+/// A VR filter op, a blit and another filter op in one submit: the VR ops' stall barrier keeps
+/// the next op's state loads from racing the VR (review I1). Filtered parts match the hardware
+/// sampling model, the blit premultiplied OVER, all within ±3.
+#[test]
+fn filter_blit_filter_in_one_submit() {
+    let Some(_r) = etna_util::renderer() else {
+        return skip();
+    };
+    let mut dev = etna_util::device().unwrap();
+    let bg = 0xff20_2020;
+    let (dw, dh) = (96usize, 64usize);
+    // Opaque gradients with hard-edged 8×8 checks, so both smooth and edge filtering show.
+    let a = Img::new(64, 48, |x, y| {
+        let chk = if (x / 8 + y / 8) % 2 == 0 { 200 } else { 30 };
+        0xff00_0000 | ((x * 4) as u32) << 16 | ((y * 5) as u32) << 8 | chk
+    });
+    // Premultiplied, translucent.
+    let b = Img::new(24, 24, |x, y| {
+        let al = 64 + ((x * 8 + y * 3) % 192) as u32;
+        al << 24 | (al * x as u32 / 24) << 16 | (al * y as u32 / 24) << 8 | (al / 2)
+    });
+    let (a_bo, b_bo) = (bo_with(&dev, &a), bo_with(&dev, &b));
+    let d_bo = bo_with(&dev, &Img::filled(dw, dh, bg));
+
+    let mut cmd = CmdBuf::default();
+    let d = test_support::linear_argb(&mut cmd, &d_bo, dw as u32, dh as u32);
+    let sa = test_support::linear_argb(&mut cmd, &a_bo, 64, 48);
+    let sb = test_support::linear_argb(&mut cmd, &b_bo, 24, 24);
+    // 0.75: 64×48 -> 48×36 at (4, 4), drawn as two windows.
+    let r1 = (4, 4, 48, 36);
+    test_support::filter(
+        &mut cmd,
+        &d,
+        &sa,
+        None,
+        (0.0, 0.0, 64.0, 48.0),
+        r1,
+        &[(4, 4, 48, 20), (4, 24, 48, 16)],
+    );
+    // Blended over the right part of it and beyond.
+    test_support::blit(&mut cmd, &d, &sb, Some(200), (0, 0, 24, 24), (30, 20, 24, 24));
+    // 2×: 16×12 from (8, 8) -> 32×24 at (58, 8).
+    let r2 = (58, 8, 32, 24);
+    test_support::filter(&mut cmd, &d, &sa, None, (8.0, 8.0, 16.0, 12.0), r2, &[r2]);
+    assert!(cmd.len() <= test_support::MAX_SUBMIT_WORDS);
+    dev.submit(&cmd).unwrap().wait().unwrap();
+    let got = read_bo(&d_bo, dw, dh);
+
+    let mut want = Img::filled(dw, dh, bg);
+    let f1 = etna_util::ref_scale_bilinear_hw(&a, (0.0, 0.0, 64.0, 48.0), 48, 36);
+    want.blend_from(&f1, false, (0, 0, 48, 36), (4, 4), 255, false);
+    etna_util::ref_over_premul_alpha(&mut want, &b, (30, 20), 200);
+    let f2 = etna_util::ref_scale_bilinear_hw(&a, (8.0, 8.0, 16.0, 12.0), 32, 24);
+    want.blend_from(&f2, false, (0, 0, 32, 24), (58, 8), 255, false);
+    etna_util::assert_close(&got, &want, 3, "filter -> blit -> filter");
+}
+
 // --- the hardware sampling model (host-only, no 2D core needed) -----------------------------
 
 #[test]
 fn ref_hw_identity_is_exact() {
     let img = Img::new(7, 5, |x, y| {
-        0x8000_0000 | (x as u32 * 37) << 16 | (y as u32 * 51) << 8 | (x * y) as u32 * 11
+        0x8000_0000 | (x as u32 * 37) << 16 | (y as u32 * 51) << 8 | ((x * y) as u32 * 11)
     });
     // 1:1 with an integer origin samples whole pixels at phase 0: the input comes back.
     assert_eq!(
