@@ -13,6 +13,7 @@ mod cmd;
 mod device;
 mod fence;
 mod ffi;
+mod regs;
 
 pub use device::find_2d_device;
 pub use fence::SyncFileFence;

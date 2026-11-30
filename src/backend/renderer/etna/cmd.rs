@@ -1,20 +1,27 @@
 //! Command buffer: 2D-pipe words, BO relocations and op boundaries. Pure Rust, no FFI.
 //!
-//! Task 1 holds only the raw helpers; the register file and op emitters come later.
+//! Register programming follows `g2d-probe/src/cs2d.c`, which was validated on the i.MX8MP's
+//! GC520L. 2D state persists across submits and processes, so every op re-emits its full state:
+//! destination block, source block, blend block, draws, then a PE2D cache flush.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use super::device::Bo;
+use super::regs::*;
 
-/// `GL_FLUSH_CACHE` (state.xml.h `VIVS_GL_FLUSH_CACHE`).
-pub const GL_FLUSH_CACHE: u32 = 0x380C;
-/// `GL_FLUSH_CACHE.PE2D` (state.xml.h `VIVS_GL_FLUSH_CACHE_PE2D`).
-pub const GL_FLUSH_CACHE_PE2D: u32 = 0x8;
+pub use super::regs::{
+    VIVS_GL_FLUSH_CACHE as GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_PE2D as GL_FLUSH_CACHE_PE2D,
+};
 
-/// `VIV_FE_LOAD_STATE_HEADER_OP_LOAD_STATE`.
-const LOAD_STATE_OP: u32 = 0x0800_0000;
 /// Largest `VIV_FE_LOAD_STATE_HEADER_COUNT` (10-bit field).
 const LOAD_STATE_MAX: usize = 0x3ff;
+/// Most rectangles one `DRAW_2D` carries (the 8-bit count field encodes 256 as 0).
+const DRAW_2D_MAX: usize = 256;
+/// Most rectangles (or blit pairs, or stretch clips) per op, so that one op stays far below a
+/// command stream; a longer list becomes several ops, each re-emitting its full state.
+const OP_RECTS_MAX: usize = 1024;
+/// `TILE_CONFIG.SUPERTILE_VERSION` that reads Mesa's super-tiled layout (phase 0, Q3).
+const SUPERTILE_VERSION: u32 = 2;
 
 /// Index into [`CmdBuf::bos`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,11 +37,92 @@ pub(crate) struct Reloc {
     pub(crate) write: bool,
 }
 
+/// Memory layout of a surface.
+#[allow(dead_code)] // constructed by the renderer from the next task on
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tiling {
+    Linear,
+    /// `DRM_FORMAT_MOD_VIVANTE_TILED`.
+    Tiled,
+    /// `DRM_FORMAT_MOD_VIVANTE_SUPER_TILED`.
+    SuperTiled,
+}
+
+/// How a source is combined with the destination.
+#[allow(dead_code)] // constructed by the renderer from the next task on
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Blend {
+    /// Replace the destination.
+    Copy,
+    /// Premultiplied OVER, the source scaled by `global_alpha / 255`.
+    Over { global_alpha: u8 },
+}
+
+/// A rectangle in 2D-core pixel coordinates; `x2 = x + w`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rect {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+}
+
+impl Rect {
+    pub(crate) const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Rect { x, y, w, h }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    /// The overlap of two rectangles, `None` if it is empty.
+    fn intersect(&self, o: &Rect) -> Option<Rect> {
+        let x = self.x.max(o.x);
+        let y = self.y.max(o.y);
+        let x2 = (self.x.saturating_add(self.w)).min(o.x.saturating_add(o.w));
+        let y2 = (self.y.saturating_add(self.h)).min(o.y.saturating_add(o.h));
+        let r = Rect::new(x, y, x2.saturating_sub(x), y2.saturating_sub(y));
+        (!self.is_empty() && !o.is_empty() && !r.is_empty()).then_some(r)
+    }
+
+    fn translate(&self, dx: i32, dy: i32) -> Rect {
+        Rect::new(self.x + dx, self.y + dy, self.w, self.h)
+    }
+
+    fn contains(&self, o: &Rect) -> bool {
+        o.x >= self.x && o.y >= self.y && o.x + o.w <= self.x + self.w && o.y + o.h <= self.y + self.h
+    }
+}
+
+/// A surface as the 2D core sees it: one plane in one BO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SurfDesc {
+    pub(crate) bo: BoId,
+    /// Byte offset of the first pixel in the BO.
+    pub(crate) offset: u32,
+    /// Bytes per row (of tiles, for tiled layouts, as the 2D core expects).
+    pub(crate) stride: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// `DE_FORMAT_*`.
+    pub(crate) format: u32,
+    pub(crate) tiling: Tiling,
+    /// Whether the alpha channel is meaningful (ARGB) or undefined (XRGB, read as opaque).
+    pub(crate) has_alpha: bool,
+}
+
+impl SurfDesc {
+    fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.width as i32, self.height as i32)
+    }
+}
+
 /// A 2D-pipe command buffer, copied into an `etna_cmd_stream` by `Device::submit`.
 #[derive(Debug, Default)]
 pub struct CmdBuf {
     pub(crate) words: Vec<u32>,
-    /// Sorted by `word`.
+    /// Sorted by `word`, strictly increasing.
     pub(crate) relocs: Vec<Reloc>,
     /// Word index just past each op; a submit may split only here.
     pub(crate) op_ends: Vec<usize>,
@@ -42,6 +130,12 @@ pub struct CmdBuf {
 }
 
 impl CmdBuf {
+    /// An empty buffer for host tests, whose [`SurfDesc`]s use made-up [`BoId`]s.
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::default()
+    }
+
     /// Append a raw word.
     pub fn push(&mut self, word: u32) {
         self.words.push(word);
@@ -51,8 +145,15 @@ impl CmdBuf {
     /// padded to 64 bits.
     pub fn load_state(&mut self, addr: u32, values: &[u32]) {
         assert!(!values.is_empty() && values.len() <= LOAD_STATE_MAX);
-        debug_assert!(self.words.len().is_multiple_of(2), "LOAD_STATE must start 64-bit aligned");
-        self.push(LOAD_STATE_OP | ((values.len() as u32) << 16) | ((addr >> 2) & 0xffff));
+        debug_assert!(
+            self.words.len().is_multiple_of(2),
+            "LOAD_STATE must start 64-bit aligned"
+        );
+        self.push(
+            VIV_FE_LOAD_STATE_HEADER_OP_LOAD_STATE
+                | VIV_FE_LOAD_STATE_HEADER_COUNT(values.len() as u32)
+                | VIV_FE_LOAD_STATE_HEADER_OFFSET(addr >> 2),
+        );
         self.words.extend_from_slice(values);
         if values.len().is_multiple_of(2) {
             self.push(0);
@@ -75,6 +176,345 @@ impl CmdBuf {
     }
 }
 
+#[allow(dead_code)] // the renderer (`mod.rs`) starts using the emitters in the next task
+impl CmdBuf {
+    /// The [`BoId`] of `bo` in this buffer, adding it on first use. The buffer keeps it alive
+    /// until the buffer is dropped, i.e. past the submit.
+    pub(crate) fn add_bo(&mut self, bo: &Arc<Bo>) -> BoId {
+        match self.bos.iter().position(|b| Arc::ptr_eq(b, bo)) {
+            Some(i) => BoId(i),
+            None => {
+                self.bos.push(bo.clone());
+                BoId(self.bos.len() - 1)
+            }
+        }
+    }
+
+    /// Fill `rects` of `dst` with `argb` (no blending). Rects are clipped to `dst`.
+    pub(crate) fn clear(&mut self, dst: &SurfDesc, argb: u32, rects: &[Rect]) {
+        let target = dst.bounds();
+        let rects: Vec<Rect> = rects.iter().filter_map(|r| r.intersect(&target)).collect();
+        for chunk in rects.chunks(OP_RECTS_MAX) {
+            self.dst_block(dst, VIVS_DE_DEST_CONFIG_COMMAND_CLEAR);
+            self.state(VIVS_DE_CLEAR_PIXEL_VALUE32, argb);
+            self.blend_block(Blend::Copy, true);
+            self.draw_rects(chunk);
+            self.finish_op();
+        }
+    }
+
+    /// 1:1 copy or blend of `src` into `dst`, one `(src rect, dst rect)` pair at a time.
+    /// Each pair is clipped to both surfaces.
+    pub(crate) fn blit(&mut self, dst: &SurfDesc, src: &SurfDesc, blend: Blend, pairs: &[(Rect, Rect)]) {
+        let (sb, db) = (src.bounds(), dst.bounds());
+        let pairs: Vec<(Rect, Rect)> = pairs
+            .iter()
+            .filter_map(|(s, d)| {
+                assert!(s.w == d.w && s.h == d.h, "blit is 1:1: {s:?} -> {d:?}");
+                let (dx, dy) = (d.x - s.x, d.y - s.y);
+                let d = s.intersect(&sb)?.translate(dx, dy).intersect(&db)?;
+                Some((d.translate(-dx, -dy), d))
+            })
+            .collect();
+        for chunk in pairs.chunks(OP_RECTS_MAX) {
+            self.dst_block(dst, VIVS_DE_DEST_CONFIG_COMMAND_BIT_BLT);
+            self.src_block(src);
+            self.blend_block(blend, src.has_alpha);
+            for (s, d) in chunk {
+                self.src_rect(s);
+                self.draw_rects(std::slice::from_ref(d));
+            }
+            self.finish_op();
+        }
+    }
+
+    /// Nearest-neighbour scale of `src_rect` of a LINEAR `src` onto `dst_rect` of `dst`,
+    /// writing only inside `clips` (each clipped to `dst_rect` and `dst`).
+    ///
+    /// Destination pixel `dst_rect.x + i` samples source pixel
+    /// `src_rect.x + i * (src_rect.w - 1) / (dst_rect.w - 1)` (endpoint to endpoint, as in
+    /// cs2d), likewise for y. Where `dst_rect` sticks out of the top or left of `dst`, the draw
+    /// starts at the edge and the source origin moves on by the skipped pixels, rounded down to
+    /// a whole source pixel.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stretch(
+        &mut self,
+        dst: &SurfDesc,
+        src: &SurfDesc,
+        blend: Blend,
+        src_rect: Rect,
+        dst_rect: Rect,
+        clips: &[Rect],
+    ) {
+        debug_assert_eq!(
+            src.tiling,
+            Tiling::Linear,
+            "stretch from a tiled source; de-tile it first"
+        );
+        debug_assert!(
+            src.bounds().contains(&src_rect),
+            "stretch source {src_rect:?} outside the {}x{} surface",
+            src.width,
+            src.height
+        );
+        // Never read outside the source, even if the caller got it wrong.
+        let Some(src_rect) = src_rect.intersect(&src.bounds()) else {
+            return;
+        };
+        let Some(vis) = dst_rect.intersect(&dst.bounds()) else {
+            return;
+        };
+        let clips: Vec<Rect> = clips.iter().filter_map(|c| c.intersect(&vis)).collect();
+        if clips.is_empty() {
+            return;
+        }
+        let fx = stretch_factor(src_rect.w, dst_rect.w);
+        let fy = stretch_factor(src_rect.h, dst_rect.h);
+        let skip = |n: i32, f: u32| ((n as u64 * f as u64) >> 16) as i32;
+        let sx = skip(vis.x - dst_rect.x, fx);
+        let sy = skip(vis.y - dst_rect.y, fy);
+        let src_rect = Rect::new(src_rect.x + sx, src_rect.y + sy, src_rect.w - sx, src_rect.h - sy);
+
+        for chunk in clips.chunks(OP_RECTS_MAX) {
+            self.dst_block(dst, VIVS_DE_DEST_CONFIG_COMMAND_STRETCH_BLT);
+            self.src_block(src);
+            self.src_rect(&src_rect);
+            self.blend_block(blend, src.has_alpha);
+            self.state(VIVS_DE_STRETCH_FACTOR_LOW, VIVS_DE_STRETCH_FACTOR_LOW_X(fx));
+            self.state(VIVS_DE_STRETCH_FACTOR_HIGH, VIVS_DE_STRETCH_FACTOR_HIGH_Y(fy));
+            for c in chunk {
+                self.clip(c);
+                self.draw_rects(std::slice::from_ref(&vis));
+            }
+            self.finish_op();
+        }
+    }
+
+    /// Word ranges of at most `max_words` each, cut only at op boundaries, covering every word
+    /// once. A single op longer than `max_words` gets a range of its own.
+    pub(crate) fn split_ops(&self, max_words: usize) -> Vec<Range<usize>> {
+        let tail = (self.op_ends.last() != Some(&self.words.len()) && !self.words.is_empty())
+            .then_some(self.words.len());
+        let mut out = Vec::new();
+        let (mut start, mut last) = (0, 0);
+        for end in self.op_ends.iter().copied().chain(tail) {
+            if end - start > max_words && last > start {
+                out.push(start..last);
+                start = last;
+            }
+            last = end;
+        }
+        if last > start {
+            out.push(start..last);
+        }
+        out
+    }
+
+    // --- blocks, after cs2d.c ---------------------------------------------------------------
+
+    /// One register write.
+    fn state(&mut self, addr: u32, value: u32) {
+        self.load_state(addr, &[value]);
+    }
+
+    /// One register write whose value the kernel patches with `bo`'s GPU address + `offset`.
+    fn reloc(&mut self, addr: u32, bo: BoId, offset: u32, write: bool) {
+        let word = self.words.len() + 1;
+        self.state(addr, 0);
+        self.relocs.push(Reloc {
+            word,
+            bo,
+            offset,
+            write,
+        });
+    }
+
+    /// cs_clip: writes are limited to `c` (bottom-right exclusive).
+    fn clip(&mut self, c: &Rect) {
+        let (x, y, x2, y2) = (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32);
+        self.state(
+            VIVS_DE_CLIP_TOP_LEFT,
+            VIVS_DE_CLIP_TOP_LEFT_X(x) | VIVS_DE_CLIP_TOP_LEFT_Y(y),
+        );
+        self.state(
+            VIVS_DE_CLIP_BOTTOM_RIGHT,
+            VIVS_DE_CLIP_BOTTOM_RIGHT_X(x2) | VIVS_DE_CLIP_BOTTOM_RIGHT_Y(y2),
+        );
+    }
+
+    /// cs_dst: ROP, PE, tiling, rotation and full-target clip state, then the target itself.
+    fn dst_block(&mut self, dst: &SurfDesc, command: u32) {
+        debug_assert_eq!(dst.tiling, Tiling::Linear, "render targets are LINEAR");
+        debug_assert!(dst.stride.is_multiple_of(4) && dst.offset.is_multiple_of(4));
+        // ROP 0xcc: plain source copy (for CLEAR the "source" is the clear colour).
+        self.state(
+            VIVS_DE_ROP,
+            VIVS_DE_ROP_ROP_FG(0xcc) | VIVS_DE_ROP_ROP_BG(0xcc) | VIVS_DE_ROP_TYPE_ROP4,
+        );
+        // No YUV conversion; dithering off.
+        self.state(VIVS_DE_PE_CONTROL, 0);
+        self.state(VIVS_DE_PE_DITHER_LOW, 0xffff_ffff);
+        self.state(VIVS_DE_PE_DITHER_HIGH, 0xffff_ffff);
+        self.state(VIVS_DE_CONFIG, 0);
+        self.state(VIVS_DE_SRC_ORIGIN_FRACTION, 0);
+        // The super-tile layout Mesa writes (phase 0, Q3).
+        self.state(
+            VIVS_DE_TILE_CONFIG,
+            VIVS_DE_TILE_CONFIG_SUPERTILE_VERSION(SUPERTILE_VERSION),
+        );
+        self.reloc(VIVS_DE_DEST_ADDRESS, dst.bo, dst.offset, true);
+        self.state(VIVS_DE_DEST_STRIDE, dst.stride);
+        self.state(
+            VIVS_DE_DEST_ROTATION_HEIGHT,
+            VIVS_DE_DEST_ROTATION_HEIGHT_HEIGHT(dst.height),
+        );
+        self.state(
+            VIVS_DE_DEST_ROTATION_CONFIG,
+            VIVS_DE_DEST_ROTATION_CONFIG_WIDTH(dst.width),
+        );
+        self.clip(&dst.bounds());
+        self.state(
+            VIVS_DE_DEST_CONFIG,
+            command
+                | VIVS_DE_DEST_CONFIG_FORMAT(dst.format)
+                | VIVS_DE_DEST_CONFIG_SWIZZLE(DE_SWIZZLE_ARGB)
+                | VIVS_DE_DEST_CONFIG_TILED_DISABLE
+                | VIVS_DE_DEST_CONFIG_MINOR_TILED_DISABLE,
+        );
+        self.state(
+            VIVS_DE_ROT_ANGLE,
+            VIVS_DE_ROT_ANGLE_SRC(DE_ROT_MODE_ROT0) | VIVS_DE_ROT_ANGLE_DST(DE_ROT_MODE_ROT0),
+        );
+    }
+
+    /// cs_src without the origin and size (see [`Self::src_rect`]).
+    fn src_block(&mut self, src: &SurfDesc) {
+        debug_assert!(src.stride.is_multiple_of(4) && src.offset.is_multiple_of(4));
+        self.reloc(VIVS_DE_SRC_ADDRESS, src.bo, src.offset, false);
+        self.state(VIVS_DE_SRC_STRIDE, src.stride);
+        self.state(
+            VIVS_DE_SRC_ROTATION_HEIGHT,
+            VIVS_DE_SRC_ROTATION_HEIGHT_HEIGHT(src.height),
+        );
+        self.state(
+            VIVS_DE_SRC_ROTATION_CONFIG,
+            VIVS_DE_SRC_ROTATION_CONFIG_WIDTH(src.width),
+        );
+        // Weston MR !1622: both Vivante tiled layouts set SRC_CONFIG.TILED; super-tiled adds
+        // SRC_EX_CONFIG.SUPER_TILED and reads with TILE_CONFIG.SUPERTILE_VERSION (dst_block).
+        let tiled = match src.tiling {
+            Tiling::Linear => VIVS_DE_SRC_CONFIG_TILED_DISABLE,
+            Tiling::Tiled | Tiling::SuperTiled => VIVS_DE_SRC_CONFIG_TILED_ENABLE,
+        };
+        self.state(
+            VIVS_DE_SRC_CONFIG,
+            VIVS_DE_SRC_CONFIG_SOURCE_FORMAT(src.format)
+                | VIVS_DE_SRC_CONFIG_SWIZZLE(DE_SWIZZLE_ARGB)
+                | tiled,
+        );
+        let super_tiled = match src.tiling {
+            Tiling::SuperTiled => VIVS_DE_SRC_EX_CONFIG_SUPER_TILED_ENABLE,
+            Tiling::Linear | Tiling::Tiled => VIVS_DE_SRC_EX_CONFIG_SUPER_TILED_DISABLE,
+        };
+        self.state(VIVS_DE_SRC_EX_CONFIG, super_tiled);
+    }
+
+    /// Source origin and size of the next draw.
+    fn src_rect(&mut self, r: &Rect) {
+        let (x, y, w, h) = (r.x as u32, r.y as u32, r.w as u32, r.h as u32);
+        self.state(
+            VIVS_DE_SRC_ORIGIN,
+            VIVS_DE_SRC_ORIGIN_X(x) | VIVS_DE_SRC_ORIGIN_Y(y),
+        );
+        self.state(VIVS_DE_SRC_SIZE, VIVS_DE_SRC_SIZE_X(w) | VIVS_DE_SRC_SIZE_Y(h));
+    }
+
+    /// cs_blend: every blend and colour-multiply register, every op. The colour-multiply stage
+    /// runs even with blending off and 2D state persists across submits, so `Copy` resets it or
+    /// a previous op's global premultiply would scale this copy (phase 0, `copy_after_ga64`).
+    fn blend_block(&mut self, blend: Blend, src_alpha: bool) {
+        let (control, global, modes, multiply) = match blend {
+            Blend::Copy => (
+                VIVS_DE_ALPHA_CONTROL_ENABLE_OFF,
+                0xff00_0000,
+                VIVS_DE_ALPHA_MODES_GLOBAL_SRC_ALPHA_MODE_NORMAL
+                    | VIVS_DE_ALPHA_MODES_SRC_BLENDING_MODE(DE_BLENDMODE_ONE)
+                    | VIVS_DE_ALPHA_MODES_DST_BLENDING_MODE(DE_BLENDMODE_ZERO),
+                VIVS_DE_COLOR_MULTIPLY_MODES_SRC_PREMULTIPLY_DISABLE
+                    | VIVS_DE_COLOR_MULTIPLY_MODES_DST_PREMULTIPLY_DISABLE
+                    | VIVS_DE_COLOR_MULTIPLY_MODES_SRC_GLOBAL_PREMULTIPLY_DISABLE
+                    | VIVS_DE_COLOR_MULTIPLY_MODES_DST_DEMULTIPLY_DISABLE,
+            ),
+            // Premultiplied OVER: src ONE, dst INVERSED (1 - src alpha).
+            Blend::Over { global_alpha } => {
+                let faded = global_alpha < 255;
+                let alpha_mode = match (faded, src_alpha) {
+                    // Per-pixel alpha scaled by the global one.
+                    (true, true) => VIVS_DE_ALPHA_MODES_GLOBAL_SRC_ALPHA_MODE_SCALED,
+                    // XRGB: alpha in memory is undefined; use the global alpha (255 = opaque).
+                    (_, false) => VIVS_DE_ALPHA_MODES_GLOBAL_SRC_ALPHA_MODE_GLOBAL,
+                    (false, true) => VIVS_DE_ALPHA_MODES_GLOBAL_SRC_ALPHA_MODE_NORMAL,
+                };
+                // A fade also scales the premultiplied colour by the global alpha.
+                let global_premultiply = if faded {
+                    VIVS_DE_COLOR_MULTIPLY_MODES_SRC_GLOBAL_PREMULTIPLY_ALPHA
+                } else {
+                    VIVS_DE_COLOR_MULTIPLY_MODES_SRC_GLOBAL_PREMULTIPLY_DISABLE
+                };
+                (
+                    VIVS_DE_ALPHA_CONTROL_ENABLE_ON,
+                    (global_alpha as u32) << 24,
+                    alpha_mode
+                        | VIVS_DE_ALPHA_MODES_SRC_BLENDING_MODE(DE_BLENDMODE_ONE)
+                        | VIVS_DE_ALPHA_MODES_DST_BLENDING_MODE(DE_BLENDMODE_INVERSED),
+                    global_premultiply
+                        | VIVS_DE_COLOR_MULTIPLY_MODES_SRC_PREMULTIPLY_DISABLE
+                        | VIVS_DE_COLOR_MULTIPLY_MODES_DST_PREMULTIPLY_DISABLE
+                        | VIVS_DE_COLOR_MULTIPLY_MODES_DST_DEMULTIPLY_DISABLE,
+                )
+            }
+        };
+        self.state(VIVS_DE_ALPHA_CONTROL, control);
+        self.state(VIVS_DE_GLOBAL_SRC_COLOR, global);
+        self.state(VIVS_DE_ALPHA_MODES, modes);
+        self.state(VIVS_DE_COLOR_MULTIPLY_MODES, multiply);
+    }
+
+    /// cs_draw_rects: `DRAW_2D` commands of at most 256 rects. The rects must be non-empty and
+    /// inside the target.
+    fn draw_rects(&mut self, rects: &[Rect]) {
+        for chunk in rects.chunks(DRAW_2D_MAX) {
+            // The count field is 8 bits wide; 256 is encoded as 0.
+            self.push(
+                VIV_FE_DRAW_2D_HEADER_OP_DRAW_2D | VIV_FE_DRAW_2D_HEADER_COUNT(chunk.len() as u32 & 0xff),
+            );
+            // Pad so the rects stay 64-bit aligned.
+            self.push(0xdead_beef);
+            for r in chunk {
+                debug_assert!(!r.is_empty() && r.x >= 0 && r.y >= 0);
+                let (x, y, x2, y2) = (r.x as u32, r.y as u32, (r.x + r.w) as u32, (r.y + r.h) as u32);
+                self.push(VIV_FE_DRAW_2D_TOP_LEFT_X(x) | VIV_FE_DRAW_2D_TOP_LEFT_Y(y));
+                self.push(VIV_FE_DRAW_2D_BOTTOM_RIGHT_X(x2) | VIV_FE_DRAW_2D_BOTTOM_RIGHT_Y(y2));
+            }
+        }
+    }
+
+    /// End an op: flush the PE2D cache, mark the boundary. No barrier (phase 0, Q4).
+    fn finish_op(&mut self) {
+        self.state(VIVS_GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_PE2D);
+        self.end_op();
+    }
+}
+
+/// 16.16 source step per destination pixel, endpoint to endpoint (spike / Weston MR convention).
+/// 0 when either side is a single pixel: every destination pixel samples the first source pixel.
+fn stretch_factor(src: i32, dst: i32) -> u32 {
+    if dst <= 1 || src <= 1 {
+        return 0;
+    }
+    (((src as u64 - 1) << 16) / (dst as u64 - 1)) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +533,501 @@ mod tests {
         let mut c = CmdBuf::default();
         c.load_state(0x1200, &[1, 2]);
         assert_eq!(c.words, vec![0x0802_0480, 1, 2, 0]);
+    }
+
+    // --- stream decoder -------------------------------------------------------------------
+
+    #[derive(Debug)]
+    enum Cmd {
+        /// `at` is the index of the header word.
+        State {
+            at: usize,
+            addr: u32,
+            values: Vec<u32>,
+        },
+        Draw {
+            rects: Vec<(u32, u32)>,
+        },
+    }
+
+    /// Decode a stream (or an op-aligned slice of it); panics on anything malformed.
+    fn decode(words: &[u32], base: usize) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            assert!(
+                (base + i).is_multiple_of(2),
+                "command header at odd word {}",
+                base + i
+            );
+            let h = words[i];
+            match h >> 27 {
+                1 => {
+                    let n = ((h >> 16) & 0x3ff) as usize;
+                    assert!(n > 0);
+                    let addr = (h & 0xffff) << 2;
+                    out.push(Cmd::State {
+                        at: base + i,
+                        addr,
+                        values: words[i + 1..i + 1 + n].to_vec(),
+                    });
+                    i += 1 + n;
+                    if !(1 + n).is_multiple_of(2) {
+                        assert_eq!(words[i], 0, "LOAD_STATE pad word");
+                        i += 1;
+                    }
+                }
+                4 => {
+                    let n = match (h >> 8) & 0xff {
+                        0 => 256,
+                        n => n as usize,
+                    };
+                    let rects = (0..n)
+                        .map(|k| (words[i + 2 + 2 * k], words[i + 3 + 2 * k]))
+                        .collect();
+                    out.push(Cmd::Draw { rects });
+                    i += 2 + 2 * n;
+                }
+                op => panic!("unknown opcode {op} at word {}", base + i),
+            }
+        }
+        assert_eq!(i, words.len(), "stream ends inside a command");
+        out
+    }
+
+    fn op_range(c: &CmdBuf, op: usize) -> Range<usize> {
+        let start = if op == 0 { 0 } else { c.op_ends[op - 1] };
+        start..c.op_ends[op]
+    }
+
+    fn decode_op(c: &CmdBuf, op: usize) -> Vec<Cmd> {
+        let r = op_range(c, op);
+        decode(&c.words[r.clone()], r.start)
+    }
+
+    /// Every value written to `addr`, in order.
+    fn writes(cmds: &[Cmd], addr: u32) -> Vec<u32> {
+        cmds.iter()
+            .flat_map(|c| match c {
+                Cmd::State { addr: a, values, .. } => values
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| *a + 4 * *k as u32 == addr)
+                    .map(|(_, v)| *v)
+                    .collect(),
+                Cmd::Draw { .. } => Vec::new(),
+            })
+            .collect()
+    }
+
+    fn last_write(cmds: &[Cmd], addr: u32) -> u32 {
+        *writes(cmds, addr)
+            .last()
+            .unwrap_or_else(|| panic!("no write to {addr:#x}"))
+    }
+
+    fn draw_counts(cmds: &[Cmd]) -> Vec<usize> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Cmd::Draw { rects } => Some(rects.len()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn surf(bo: usize, w: u32, h: u32, tiling: Tiling, has_alpha: bool) -> SurfDesc {
+        SurfDesc {
+            bo: BoId(bo),
+            offset: 64 * bo as u32,
+            stride: w * 4,
+            width: w,
+            height: h,
+            format: if has_alpha {
+                DE_FORMAT_A8R8G8B8
+            } else {
+                DE_FORMAT_X8R8G8B8
+            },
+            tiling,
+            has_alpha,
+        }
+    }
+
+    fn dst() -> SurfDesc {
+        surf(0, 100, 80, Tiling::Linear, true)
+    }
+
+    fn src(tiling: Tiling) -> SurfDesc {
+        surf(1, 64, 64, tiling, true)
+    }
+
+    const R: Rect = Rect::new(4, 4, 16, 16);
+
+    // --- the brief's tests ----------------------------------------------------------------
+
+    #[test]
+    fn copy_after_fade_resets_colour_multiply() {
+        let mut c = CmdBuf::new_for_test();
+        c.blit(
+            &dst(),
+            &src(Tiling::Linear),
+            Blend::Over { global_alpha: 64 },
+            &[(R, R)],
+        );
+        c.blit(&dst(), &src(Tiling::Linear), Blend::Copy, &[(R, R)]);
+        assert_eq!(c.op_ends.len(), 2);
+
+        let fade = decode_op(&c, 0);
+        assert_eq!(
+            last_write(&fade, VIVS_DE_ALPHA_CONTROL),
+            VIVS_DE_ALPHA_CONTROL_ENABLE_ON
+        );
+        assert_eq!(last_write(&fade, VIVS_DE_GLOBAL_SRC_COLOR), 64 << 24);
+        assert_eq!(
+            last_write(&fade, VIVS_DE_COLOR_MULTIPLY_MODES),
+            VIVS_DE_COLOR_MULTIPLY_MODES_SRC_GLOBAL_PREMULTIPLY_ALPHA
+        );
+        assert_eq!(
+            last_write(&fade, VIVS_DE_ALPHA_MODES),
+            VIVS_DE_ALPHA_MODES_GLOBAL_SRC_ALPHA_MODE_SCALED
+                | VIVS_DE_ALPHA_MODES_SRC_BLENDING_MODE(DE_BLENDMODE_ONE)
+                | VIVS_DE_ALPHA_MODES_DST_BLENDING_MODE(DE_BLENDMODE_INVERSED)
+        );
+
+        let copy = decode_op(&c, 1);
+        assert_eq!(last_write(&copy, VIVS_DE_COLOR_MULTIPLY_MODES), 0);
+        assert_eq!(
+            last_write(&copy, VIVS_DE_ALPHA_CONTROL),
+            VIVS_DE_ALPHA_CONTROL_ENABLE_OFF
+        );
+    }
+
+    #[test]
+    fn every_op_reemits_tile_config_v2() {
+        let mut c = CmdBuf::new_for_test();
+        c.clear(&dst(), 0xff00_ff00, &[R]);
+        c.blit(&dst(), &src(Tiling::SuperTiled), Blend::Copy, &[(R, R)]);
+        c.stretch(
+            &dst(),
+            &src(Tiling::Linear),
+            Blend::Over { global_alpha: 255 },
+            Rect::new(0, 0, 64, 64),
+            Rect::new(0, 0, 32, 32),
+            &[Rect::new(0, 0, 32, 32)],
+        );
+        assert_eq!(c.op_ends.len(), 3);
+        for op in 0..3 {
+            let cmds = decode_op(&c, op);
+            let tile = writes(&cmds, VIVS_DE_TILE_CONFIG);
+            assert_eq!(tile.len(), 1, "op {op}");
+            assert_eq!(
+                tile[0] & VIVS_DE_TILE_CONFIG_SUPERTILE_VERSION__MASK,
+                2,
+                "op {op}"
+            );
+            assert_eq!(last_write(&cmds, VIVS_DE_ROT_ANGLE), 0, "op {op}");
+            assert_eq!(writes(&cmds, VIVS_DE_COLOR_MULTIPLY_MODES).len(), 1, "op {op}");
+            assert_eq!(writes(&cmds, VIVS_DE_ALPHA_CONTROL).len(), 1, "op {op}");
+            assert_eq!(
+                last_write(&cmds, VIVS_GL_FLUSH_CACHE),
+                VIVS_GL_FLUSH_CACHE_PE2D,
+                "op {op}"
+            );
+            assert!(matches!(
+                cmds.last(),
+                Some(Cmd::State {
+                    addr: VIVS_GL_FLUSH_CACHE,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn draw_rects_splits_at_256() {
+        let mut c = CmdBuf::new_for_test();
+        let rects: Vec<Rect> = (0..600).map(|i| Rect::new(i % 100, i / 100, 1, 1)).collect();
+        c.clear(&dst(), 0xffff_ffff, &rects);
+        assert_eq!(c.op_ends.len(), 1);
+        let cmds = decode_op(&c, 0);
+        assert_eq!(draw_counts(&cmds), vec![256, 256, 88]);
+        // The rects come out in order, as (x | y << 16, x2 | y2 << 16).
+        let drawn: Vec<(u32, u32)> = cmds
+            .iter()
+            .flat_map(|c| match c {
+                Cmd::Draw { rects } => rects.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let want: Vec<(u32, u32)> = rects
+            .iter()
+            .map(|r| {
+                let (x, y) = (r.x as u32, r.y as u32);
+                (x | y << 16, (x + 1) | (y + 1) << 16)
+            })
+            .collect();
+        assert_eq!(drawn, want);
+    }
+
+    #[test]
+    fn empty_rect_lists_emit_no_draw() {
+        let mut c = CmdBuf::new_for_test();
+        c.clear(&dst(), 0, &[]);
+        c.blit(&dst(), &src(Tiling::Linear), Blend::Copy, &[]);
+        c.stretch(
+            &dst(),
+            &src(Tiling::Linear),
+            Blend::Copy,
+            Rect::new(0, 0, 8, 8),
+            Rect::new(0, 0, 16, 16),
+            &[],
+        );
+        // Rects that are empty or wholly outside the target emit nothing either.
+        c.clear(
+            &dst(),
+            0,
+            &[
+                Rect::new(0, 0, 0, 5),
+                Rect::new(-20, -20, 10, 10),
+                Rect::new(100, 0, 5, 5),
+            ],
+        );
+        c.blit(
+            &dst(),
+            &src(Tiling::Linear),
+            Blend::Copy,
+            &[(Rect::new(70, 0, 4, 4), Rect::new(0, 0, 4, 4))],
+        );
+        assert!(c.words.is_empty());
+        assert!(c.op_ends.is_empty());
+        assert!(c.relocs.is_empty());
+    }
+
+    #[test]
+    fn relocs_point_at_address_words() {
+        let mut c = CmdBuf::new_for_test();
+        let (d, s) = (dst(), src(Tiling::Linear));
+        c.blit(&d, &s, Blend::Copy, &[(R, R)]);
+        let cmds = decode(&c.words, 0);
+        let value_word = |addr| {
+            let at: Vec<usize> = cmds
+                .iter()
+                .filter_map(|c| match c {
+                    Cmd::State { at, addr: a, values } if *a == addr => {
+                        assert_eq!(values.len(), 1);
+                        Some(*at + 1)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(at.len(), 1, "{addr:#x}");
+            at[0]
+        };
+        let src_word = value_word(VIVS_DE_SRC_ADDRESS);
+        let dst_word = value_word(VIVS_DE_DEST_ADDRESS);
+        let mut want = vec![
+            Reloc {
+                word: src_word,
+                bo: s.bo,
+                offset: s.offset,
+                write: false,
+            },
+            Reloc {
+                word: dst_word,
+                bo: d.bo,
+                offset: d.offset,
+                write: true,
+            },
+        ];
+        want.sort_by_key(|r| r.word);
+        assert_eq!(c.relocs, want);
+        // What `Device::submit` requires: strictly increasing, inside the stream.
+        assert!(c.relocs.windows(2).all(|w| w[0].word < w[1].word));
+        assert!(c.relocs.iter().all(|r| r.word < c.words.len()));
+    }
+
+    #[test]
+    fn supertiled_source_sets_tiled_and_super_tiled_bits() {
+        let cfg = |tiling| {
+            let mut c = CmdBuf::new_for_test();
+            c.blit(&dst(), &src(tiling), Blend::Copy, &[(R, R)]);
+            let cmds = decode(&c.words, 0);
+            (
+                last_write(&cmds, VIVS_DE_SRC_CONFIG) & VIVS_DE_SRC_CONFIG_TILED__MASK,
+                last_write(&cmds, VIVS_DE_SRC_EX_CONFIG) & VIVS_DE_SRC_EX_CONFIG_SUPER_TILED__MASK,
+            )
+        };
+        assert_eq!(
+            cfg(Tiling::SuperTiled),
+            (
+                VIVS_DE_SRC_CONFIG_TILED_ENABLE,
+                VIVS_DE_SRC_EX_CONFIG_SUPER_TILED_ENABLE
+            )
+        );
+        assert_eq!(cfg(Tiling::Tiled), (VIVS_DE_SRC_CONFIG_TILED_ENABLE, 0));
+        assert_eq!(cfg(Tiling::Linear), (0, 0));
+    }
+
+    #[test]
+    fn split_at_op_boundaries() {
+        let mut c = CmdBuf::new_for_test();
+        for i in 0..50 {
+            let n = 1 + (i * 7) % 13;
+            let rects: Vec<Rect> = (0..n).map(|k| Rect::new(k, i, 1, 1)).collect();
+            match i % 3 {
+                0 => c.clear(&dst(), i as u32, &rects),
+                1 => {
+                    let pairs: Vec<(Rect, Rect)> = rects.iter().map(|r| (*r, *r)).collect();
+                    c.blit(
+                        &dst(),
+                        &src(Tiling::Linear),
+                        Blend::Over { global_alpha: 200 },
+                        &pairs,
+                    )
+                }
+                _ => c.stretch(
+                    &dst(),
+                    &src(Tiling::Linear),
+                    Blend::Copy,
+                    Rect::new(0, 0, 10, 10),
+                    Rect::new(0, 0, 60, 60),
+                    &rects,
+                ),
+            }
+        }
+        assert_eq!(c.op_ends.len(), 50);
+        let longest_op = (0..50).map(|op| op_range(&c, op).len()).max().unwrap();
+        for max in [
+            longest_op,
+            longest_op + 1,
+            2 * longest_op + 3,
+            1000,
+            c.len(),
+            usize::MAX,
+        ] {
+            let ranges = c.split_ops(max);
+            assert_eq!(ranges.first().unwrap().start, 0, "max {max}");
+            assert_eq!(ranges.last().unwrap().end, c.len(), "max {max}");
+            for w in ranges.windows(2) {
+                assert_eq!(w[0].end, w[1].start, "max {max}");
+            }
+            for r in &ranges {
+                assert!(!r.is_empty() && r.len() <= max, "max {max}: {r:?}");
+                assert!(
+                    c.op_ends.contains(&r.end),
+                    "max {max}: cut inside an op at {}",
+                    r.end
+                );
+                decode(&c.words[r.clone()], r.start);
+            }
+            if max >= c.len() {
+                assert_eq!(ranges.len(), 1);
+            }
+        }
+        // An op longer than the limit still gets a range of its own.
+        let ranges = c.split_ops(1);
+        assert_eq!(ranges.len(), 50);
+    }
+
+    #[test]
+    fn partial_rects_are_clipped_to_target() {
+        let all_draws = |cmds: &[Cmd]| -> Vec<(u32, u32)> {
+            cmds.iter()
+                .flat_map(|c| match c {
+                    Cmd::Draw { rects } => rects.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        let xy = |x: u32, y: u32| x | y << 16;
+
+        // Clear: (-5,-5,10,10) on a 100x80 target draws (0,0)-(5,5).
+        let mut c = CmdBuf::new_for_test();
+        c.clear(&dst(), 0, &[Rect::new(-5, -5, 10, 10), Rect::new(95, 75, 10, 10)]);
+        assert_eq!(
+            all_draws(&decode(&c.words, 0)),
+            vec![(xy(0, 0), xy(5, 5)), (xy(95, 75), xy(100, 80))]
+        );
+
+        // Blit: dst sticking out left/top moves the source origin with it; src sticking out of
+        // the 64x64 source shrinks the dst.
+        let mut c = CmdBuf::new_for_test();
+        c.blit(
+            &dst(),
+            &src(Tiling::Linear),
+            Blend::Copy,
+            &[
+                (Rect::new(10, 20, 30, 30), Rect::new(-4, -6, 30, 30)),
+                (Rect::new(50, 0, 20, 8), Rect::new(0, 0, 20, 8)),
+            ],
+        );
+        let cmds = decode(&c.words, 0);
+        assert_eq!(writes(&cmds, VIVS_DE_SRC_ORIGIN), vec![xy(14, 26), xy(50, 0)]);
+        assert_eq!(writes(&cmds, VIVS_DE_SRC_SIZE), vec![xy(26, 24), xy(14, 8)]);
+        assert_eq!(
+            all_draws(&cmds),
+            vec![(xy(0, 0), xy(26, 24)), (xy(0, 0), xy(14, 8))]
+        );
+
+        // Stretch 2x (src 11 -> dst 21 px, factor 0.5): dst starting at -4 draws from 0 and
+        // starts the source 2 pixels in; clips are limited to the visible dst rect.
+        let mut c = CmdBuf::new_for_test();
+        c.stretch(
+            &dst(),
+            &src(Tiling::Linear),
+            Blend::Copy,
+            Rect::new(3, 3, 11, 11),
+            Rect::new(-4, -4, 21, 21),
+            &[
+                Rect::new(-10, -10, 15, 15),
+                Rect::new(16, 16, 50, 50),
+                Rect::new(40, 40, 5, 5),
+            ],
+        );
+        let cmds = decode(&c.words, 0);
+        assert_eq!(last_write(&cmds, VIVS_DE_STRETCH_FACTOR_LOW), 0x8000);
+        assert_eq!(last_write(&cmds, VIVS_DE_STRETCH_FACTOR_HIGH), 0x8000);
+        assert_eq!(writes(&cmds, VIVS_DE_SRC_ORIGIN), vec![xy(5, 5)]);
+        assert_eq!(writes(&cmds, VIVS_DE_SRC_SIZE), vec![xy(9, 9)]);
+        assert_eq!(all_draws(&cmds), vec![(xy(0, 0), xy(17, 17)); 2]);
+        // Full-target clip from the dst block, then one clip per visible clip rect.
+        assert_eq!(
+            writes(&cmds, VIVS_DE_CLIP_TOP_LEFT),
+            vec![xy(0, 0), xy(0, 0), xy(16, 16)]
+        );
+        assert_eq!(
+            writes(&cmds, VIVS_DE_CLIP_BOTTOM_RIGHT),
+            vec![xy(100, 80), xy(5, 5), xy(17, 17)]
+        );
+    }
+
+    #[test]
+    fn words_are_aligned_pairs() {
+        let mut c = CmdBuf::new_for_test();
+        c.clear(&dst(), 1, &[R, Rect::new(0, 0, 3, 3)]);
+        c.blit(
+            &dst(),
+            &src(Tiling::Tiled),
+            Blend::Over { global_alpha: 255 },
+            &[(R, R)],
+        );
+        c.blit(
+            &dst(),
+            &surf(2, 32, 32, Tiling::Linear, false),
+            Blend::Over { global_alpha: 10 },
+            &[(R, R)],
+        );
+        c.stretch(
+            &dst(),
+            &src(Tiling::Linear),
+            Blend::Copy,
+            Rect::new(0, 0, 1, 1),
+            Rect::new(5, 5, 20, 20),
+            &[Rect::new(6, 6, 3, 3), Rect::new(10, 10, 4, 4)],
+        );
+        assert!(!c.words.is_empty());
+        assert!(c.words.len().is_multiple_of(2));
+        assert!(c.op_ends.iter().all(|e| e.is_multiple_of(2)));
+        // `decode` checks that every header sits on an even word and every pad word is 0.
+        decode(&c.words, 0);
     }
 }
