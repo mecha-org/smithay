@@ -15,7 +15,7 @@ use super::{
     EtnaError,
     cmd::Tiling,
     device::{Bo, Device},
-    surface::{PixFormat, Surface},
+    surface::{MAX_DIM, PixFormat, Surface},
 };
 
 /// Scratch sizes round up to multiples of this many pixels, so nearby sizes share surfaces.
@@ -76,12 +76,18 @@ impl<T> Default for ScratchPool<T> {
 impl<T: Clone> ScratchPool<T> {
     /// An item of at least `width`×`height`: the smallest free one that fits, or a new one of
     /// the size rounded up to [`SIZE_ALIGN`] from `alloc(width, height) -> (item, bytes)`.
+    /// [`EtnaError::TooLarge`] for a side above [`MAX_DIM`], without allocating.
     pub(crate) fn acquire_with(
         &mut self,
         width: u32,
         height: u32,
         alloc: impl FnOnce(u32, u32) -> Result<(T, u64), EtnaError>,
     ) -> Result<T, EtnaError> {
+        // Nothing above the 2D core's 8192 px reaches the allocator (or, through a surface,
+        // the VR): the caller skips the draw.
+        if width > MAX_DIM || height > MAX_DIM {
+            return Err(EtnaError::TooLarge);
+        }
         let (w, h) = (
             width.max(1).next_multiple_of(SIZE_ALIGN),
             height.max(1).next_multiple_of(SIZE_ALIGN),
@@ -304,5 +310,16 @@ mod tests {
         assert_eq!(pool.len(), 0);
         let b = acquire(&mut pool, &next, 64, 64);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn scratch_pool_refuses_oversize() {
+        let mut pool = ScratchPool::<u32>::default();
+        for (w, h) in [(8193, 1), (1, 8193), (16, 10002), (70_000, 1)] {
+            let got = pool.acquire_with(w, h, |_, _| panic!("allocated {w}x{h}"));
+            assert!(matches!(got, Err(EtnaError::TooLarge)), "{w}x{h}: {got:?}");
+        }
+        assert_eq!(pool.len(), 0);
+        assert!(pool.acquire_with(8192, 8192, |_, _| Ok((7, 1))).is_ok());
     }
 }

@@ -9,6 +9,7 @@ use std::{ops::Range, sync::Arc};
 use super::device::Bo;
 use super::filter::{bilinear_kernel_3tap, vr_axis};
 use super::regs::*;
+use super::surface::MAX_DIM;
 
 pub use super::regs::{
     VIVS_GL_FLUSH_CACHE as GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_PE2D as GL_FLUSH_CACHE_PE2D,
@@ -332,6 +333,16 @@ impl CmdBuf {
         let Some(vis) = dst_rect.intersect(&dst.bounds()) else {
             return;
         };
+        // Last line of defence: the VR never ran on a target or source window above the core's
+        // 8192 px, and the clip fields wrap; the Frame plans around this (`filter_chain`).
+        let max = MAX_DIM as i32;
+        if vis.w > max || vis.h > max || bounds.w > max || bounds.h > max {
+            debug_assert!(
+                false,
+                "filter window above MAX_DIM: target {vis:?}, source {bounds:?}"
+            );
+            return;
+        }
         let windows: Vec<Rect> = windows.iter().filter_map(|w| w.intersect(&vis)).collect();
         if windows.is_empty() {
             return;
@@ -1725,5 +1736,50 @@ mod tests {
             s.bounds(),
             &[Rect::new(0, 0, 32, 32)],
         );
+    }
+
+    /// A filter op whose visible target or source window is `w`×`h`.
+    fn oversize_filter(c: &mut CmdBuf, tw: u32, th: u32, sw: u32, sh: u32) {
+        let d = surf(0, tw, th, Tiling::Linear, true);
+        let s = surf(1, sw, sh, Tiling::Linear, true);
+        c.filter(
+            &d,
+            &s,
+            Blend::Copy,
+            (0.0, 0.0, sw as f64, sh as f64),
+            d.bounds(),
+            s.bounds(),
+            &[d.bounds()],
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "MAX_DIM")]
+    fn filter_refuses_target_window_over_max_dim_in_debug() {
+        oversize_filter(&mut CmdBuf::new_for_test(), 16, 10002, 16, 1000);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "MAX_DIM")]
+    fn filter_refuses_source_window_over_max_dim_in_debug() {
+        oversize_filter(&mut CmdBuf::new_for_test(), 16, 100, 8193, 4);
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn filter_refuses_windows_over_max_dim() {
+        let mut c = CmdBuf::new_for_test();
+        oversize_filter(&mut c, 16, 10002, 16, 1000);
+        oversize_filter(&mut c, 16, 100, 8193, 4);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn filter_accepts_windows_at_max_dim() {
+        let mut c = CmdBuf::new_for_test();
+        oversize_filter(&mut c, 16, 8192, 8192, 4);
+        assert!(!c.is_empty());
     }
 }

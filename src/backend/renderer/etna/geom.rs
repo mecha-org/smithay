@@ -6,7 +6,7 @@
 
 use crate::utils::{Buffer as BufferCoord, Physical, Rectangle, Size};
 
-use super::cmd::Rect;
+use super::{cmd::Rect, surface::MAX_DIM};
 
 /// How one `render_texture_from_to` turns into 2D-core ops.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,21 +191,69 @@ fn chain_axis(src_len: f64, dst_len: i32) -> Option<Vec<i32>> {
     Some(out)
 }
 
+/// One axis's lengths through `n` intermediate passes, from `src_len` to `dst_len`.
+/// - `early`: its own chain, then the destination length (scaled as soon as possible).
+/// - `late`: the whole-pixel source length, then its chain from there (scaled as late as
+///   possible), which keeps a growing axis small in the intermediates.
+fn axis_candidates(src_len: f64, dst_len: i32, chain: &[i32], n: usize) -> Vec<Vec<i32>> {
+    let mut out = Vec::new();
+    let mut early = chain.to_vec();
+    early.resize(n, dst_len);
+    out.push(early);
+    let whole = src_len.round().max(1.0);
+    if whole <= i32::MAX as f64
+        && let Some(tail) = chain_axis(whole, dst_len)
+        && tail.len() <= n
+    {
+        let mut late = vec![whole as i32; n - tail.len()];
+        late.extend(tail);
+        out.push(late);
+    }
+    out
+}
+
 /// The intermediate surface sizes of a filter blit of a `src_w`×`src_h` source onto
 /// `dst_w`×`dst_h`, so that every pass scales each axis within
-/// [`MIN_FILTER_SCALE`]..=[`MAX_FILTER_SCALE`]. Empty for a single pass. An axis that needs
-/// fewer passes reaches its destination size early and is copied 1:1 after that. `None` when
-/// no chain within range and [`MAX_CHAIN_PIXELS`] exists: the draw must be skipped.
+/// [`MIN_FILTER_SCALE`]..=[`MAX_FILTER_SCALE`] and every intermediate has both sides within
+/// [`MAX_DIM`] and at most [`MAX_CHAIN_PIXELS`]. Empty for a single pass. An axis that needs
+/// fewer passes is copied 1:1 for the rest, at its destination or its source size, whichever
+/// gives the smaller intermediates. `None` when no such chain exists: the draw must be skipped.
+/// `dst_w`/`dst_h` come from the client's viewport destination and are not bounded.
 pub(crate) fn filter_chain(src_w: f64, src_h: f64, dst_w: i32, dst_h: i32) -> Option<Vec<(i32, i32)>> {
     let xs = chain_axis(src_w, dst_w)?;
     let ys = chain_axis(src_h, dst_h)?;
     let n = xs.len().max(ys.len());
-    let at = |v: &[i32], i: usize, dst: i32| v.get(i).copied().unwrap_or(dst);
-    let sizes: Vec<(i32, i32)> = (0..n).map(|i| (at(&xs, i, dst_w), at(&ys, i, dst_h))).collect();
-    if sizes.iter().any(|&(w, h)| w as i64 * h as i64 > MAX_CHAIN_PIXELS) {
-        return None;
+    if n == 0 {
+        return Some(Vec::new());
     }
-    Some(sizes)
+    let valid = |chain: &[(i32, i32)]| {
+        let fits = |&(w, h): &(i32, i32)| {
+            (1..=MAX_DIM as i32).contains(&w)
+                && (1..=MAX_DIM as i32).contains(&h)
+                && w as i64 * h as i64 <= MAX_CHAIN_PIXELS
+        };
+        let mut cur = (src_w, src_h);
+        let mut in_range = true;
+        for &(w, h) in chain.iter().chain(std::iter::once(&(dst_w, dst_h))) {
+            in_range &= scale_in_range(cur.0, w) && scale_in_range(cur.1, h);
+            cur = (w as f64, h as f64);
+        }
+        in_range && chain.iter().all(fits)
+    };
+    let mut best: Option<(i64, Vec<(i32, i32)>)> = None;
+    for cx in axis_candidates(src_w, dst_w, &xs, n) {
+        for cy in axis_candidates(src_h, dst_h, &ys, n) {
+            let chain: Vec<(i32, i32)> = cx.iter().copied().zip(cy.iter().copied()).collect();
+            if !valid(&chain) {
+                continue;
+            }
+            let pixels = chain.iter().map(|&(w, h)| w as i64 * h as i64).sum();
+            if best.as_ref().is_none_or(|(p, _)| pixels < *p) {
+                best = Some((pixels, chain));
+            }
+        }
+    }
+    best.map(|(_, chain)| chain)
 }
 
 #[cfg(test)]
@@ -563,5 +611,37 @@ mod tests {
         assert_eq!(filter_chain(0.05, 10.0, 1, 10), None);
         // An upscale whose intermediate would exceed 4096x4096.
         assert_eq!(filter_chain(1.0, 1.0, 100_000, 100_000), None);
+    }
+
+    #[test]
+    fn filter_chain_bounds_every_side_to_max_dim() {
+        // 2x1000 shown at 42x10002: x needs a chain (21x), y does not (10x). Scaling y in the
+        // first pass would make a 16x10002 intermediate; it is scaled in the last pass instead.
+        let chain = filter_chain(2.0, 1000.0, 42, 10002).unwrap();
+        assert_eq!(chain, vec![(16, 1000)]);
+        // An in-range axis takes the smaller of its two sizes in the intermediates: the
+        // destination when it shrinks, the (whole-pixel) source when it grows.
+        assert_eq!(filter_chain(2.0, 1000.0, 42, 500), Some(vec![(16, 500)]));
+        assert_eq!(filter_chain(2.0, 100.0, 42, 300), Some(vec![(16, 100)]));
+        assert_eq!(filter_chain(1000.0, 1.0, 100_000, 3), Some(vec![(8000, 1)]));
+        // A chained axis that would pass 8192 cannot be drawn in range: skip.
+        assert_eq!(filter_chain(1000.0, 1.0, 200_000, 3), None);
+        assert_eq!(filter_chain(1.0, 1.0, 42, 100_000), None);
+        // Every intermediate side of every chain is within MAX_DIM.
+        for (sw, sh, dw, dh) in [
+            (2.0, 1000.0, 42, 10002),
+            (1000.0, 1.0, 100_000, 3),
+            (8192.0, 3.0, 1, 50),
+            (0.5, 8000.0, 9, 65000),
+        ] {
+            if let Some(chain) = filter_chain(sw, sh, dw, dh) {
+                for &(w, h) in &chain {
+                    assert!(
+                        (1..=MAX_DIM as i32).contains(&w) && (1..=MAX_DIM as i32).contains(&h),
+                        "{sw}x{sh} -> {dw}x{dh}: {chain:?}"
+                    );
+                }
+            }
+        }
     }
 }

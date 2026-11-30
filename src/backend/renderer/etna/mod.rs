@@ -177,6 +177,18 @@ fn absolute(
         .collect()
 }
 
+/// Warn, once per process, that a filtered draw outside what the 2D core can do was skipped.
+fn warn_skipped_draw(src: (f64, f64, f64, f64), dst: Rect) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        warn!(
+            ?src,
+            ?dst,
+            "etna: scaled draw outside the filter's measured scales or sizes, skipping it"
+        );
+    }
+}
+
 /// A frame of the etnaviv 2D renderer. Ops are recorded into one command buffer and submitted
 /// by [`Frame::finish`] (or on drop).
 #[derive(Debug)]
@@ -222,6 +234,30 @@ impl EtnaFrame<'_, '_> {
         self.cmd.barrier();
         let src = (src.0 - region.x as f64, src.1 - region.y as f64, src.2, src.3);
         Ok((scratch, src, local))
+    }
+
+    /// [`Self::filter_source`], then the intermediate passes of `chain` (see [`filter_chain`]):
+    /// each a whole scratch surface filtered from the previous one, each pass in range. Returns
+    /// the surface, source rect and clamp bounds the final pass reads.
+    /// [`EtnaError::TooLarge`] when a scratch surface would exceed the core's size limit.
+    fn chained_source(
+        &mut self,
+        surface: &Arc<Surface>,
+        src: (f64, f64, f64, f64),
+        chain: &[(i32, i32)],
+    ) -> Result<(Arc<Surface>, (f64, f64, f64, f64), Rect), EtnaError> {
+        let (mut source, mut src, mut bounds) = self.filter_source(surface, src)?;
+        for &(w, h) in chain {
+            let renderer = &mut *self.renderer;
+            let next = renderer.scratch.acquire(&renderer.device, w as u32, h as u32)?;
+            let whole = Rect::new(0, 0, w, h);
+            let to = next.desc(&mut self.cmd);
+            let from = source.desc(&mut self.cmd);
+            self.cmd
+                .filter(&to, &from, Blend::Copy, src, whole, bounds, &[whole]);
+            (source, src, bounds) = (next, (0.0, 0.0, w as f64, h as f64), whole);
+        }
+        Ok((source, src, bounds))
     }
 
     /// Submit everything recorded, split at op boundaries into streams that fit; the last
@@ -344,30 +380,19 @@ impl Frame for EtnaFrame<'_, '_> {
                 blend_windows,
                 alpha,
             } => {
+                // Not drawable within the filter's measured scales and sizes: skip the draw,
+                // never fail the frame (the destination is client-controlled).
                 let Some(chain) = filter_chain(src.2, src.3, dst_rect.w, dst_rect.h) else {
-                    static WARNED: AtomicBool = AtomicBool::new(false);
-                    if !WARNED.swap(true, Ordering::Relaxed) {
-                        warn!(
-                            ?src,
-                            ?dst_rect,
-                            "etna: scale outside the filter's measured range and not chainable, skipping the draw"
-                        );
-                    }
+                    warn_skipped_draw(src, dst_rect);
                     return Ok(());
                 };
-                let (mut source, mut src, mut bounds) = self.filter_source(&surface, src)?;
-                // Scales beyond one pass's measured range go through intermediate scratch
-                // surfaces, each pass in range, each drawn whole.
-                for (w, h) in chain {
-                    let renderer = &mut *self.renderer;
-                    let next = renderer.scratch.acquire(&renderer.device, w as u32, h as u32)?;
-                    let whole = Rect::new(0, 0, w, h);
-                    let to = next.desc(&mut self.cmd);
-                    let from = source.desc(&mut self.cmd);
-                    self.cmd
-                        .filter(&to, &from, Blend::Copy, src, whole, bounds, &[whole]);
-                    (source, src, bounds) = (next, (0.0, 0.0, w as f64, h as f64), whole);
-                }
+                let (source, src, bounds) = match self.chained_source(&surface, src, &chain) {
+                    Err(EtnaError::TooLarge) => {
+                        warn_skipped_draw(src, dst_rect);
+                        return Ok(());
+                    }
+                    r => r?,
+                };
                 let target = self.target.desc(&mut self.cmd);
                 let from = source.desc(&mut self.cmd);
                 if !copy_windows.is_empty() {

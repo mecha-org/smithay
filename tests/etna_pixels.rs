@@ -996,6 +996,46 @@ mod filtered {
         }
     }
 
+    /// A client-sized destination far above the core's 8192 px (final review I1): a 2×1000
+    /// buffer shown at 42×10002, mostly off the target. x needs a chain (21×), y does not
+    /// (10×); the intermediate must stay 16×1000, not 16×10002, and the frame must not fail.
+    /// A draw that cannot be planned within 8192 px is skipped, leaving the target untouched.
+    #[test]
+    fn filter_huge_destination_bounded_or_skipped() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let img = checks(2, 1000);
+        let tex = mem_texture(&mut r, &img, Fourcc::Argb8888);
+        let src = (0.0, 0.0, 2.0, 1000.0);
+        let bg = gradient(TW, TH);
+        let dst = (5, -4000, 42, 10002);
+        let mut t = target(&bg);
+        let damage = [rect(0, 0, 42, 10002)];
+        let got = draw_one(&mut r, &mut t, &tex, src, dst, &damage, &[], 1.0);
+        let mid = ref_scale_bilinear_hw(&img, src, 16, 1000);
+        let want = model(&bg, &mid, (0.0, 0.0, 16.0, 1000.0), dst, Some(255));
+        // Two passes, ±3 each.
+        assert_close(&got, &want, 6, "2x1000 -> 16x1000 -> 42x10002");
+
+        // 1×1 at 42×100000: y would need a 32768-px intermediate; skipped, frame still fine.
+        let one = Img::filled(1, 1, 0xff12_3456);
+        let tex = mem_texture(&mut r, &one, Fourcc::Argb8888);
+        let mut t = target(&bg);
+        let dst = (5, -50_000, 42, 100_000);
+        let got = draw_one(
+            &mut r,
+            &mut t,
+            &tex,
+            (0.0, 0.0, 1.0, 1.0),
+            dst,
+            &[rect(0, 0, 42, 100_000)],
+            &[],
+            1.0,
+        );
+        assert_close(&got, &bg, 0, "unplannable draw skipped");
+    }
+
     #[test]
     fn filter_subpixel_crop_1to1() {
         let Some(mut r) = etna_util::renderer() else {
