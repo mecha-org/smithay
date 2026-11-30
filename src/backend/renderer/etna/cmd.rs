@@ -346,6 +346,10 @@ impl CmdBuf {
     fn dst_block(&mut self, dst: &SurfDesc, command: u32) {
         debug_assert_eq!(dst.tiling, Tiling::Linear, "render targets are LINEAR");
         debug_assert!(dst.stride.is_multiple_of(4) && dst.offset.is_multiple_of(4));
+        debug_assert!(
+            dst.stride <= VIVS_DE_DEST_STRIDE_STRIDE__MASK,
+            "stride above 18 bits"
+        );
         // ROP 0xcc: plain source copy (for CLEAR the "source" is the clear colour).
         self.state(
             VIVS_DE_ROP,
@@ -390,6 +394,10 @@ impl CmdBuf {
     /// cs_src without the origin and size (see [`Self::src_rect`]).
     fn src_block(&mut self, src: &SurfDesc) {
         debug_assert!(src.stride.is_multiple_of(4) && src.offset.is_multiple_of(4));
+        debug_assert!(
+            src.stride <= VIVS_DE_SRC_STRIDE_STRIDE__MASK,
+            "stride above 18 bits"
+        );
         self.reloc(VIVS_DE_SRC_ADDRESS, src.bo, src.offset, false);
         self.state(VIVS_DE_SRC_STRIDE, src.stride);
         self.state(

@@ -3,7 +3,11 @@
 use std::sync::Arc;
 
 use crate::{
-    backend::allocator::{Buffer, Format, Fourcc, Modifier, dmabuf::Dmabuf, format::FormatSet},
+    backend::allocator::{
+        Buffer, Format, Fourcc, Modifier,
+        dmabuf::{Dmabuf, DmabufFlags},
+        format::FormatSet,
+    },
     utils::{Buffer as BufferCoord, Rectangle},
 };
 
@@ -11,7 +15,7 @@ use super::{
     EtnaError,
     cmd::{BoId, CmdBuf, SurfDesc, Tiling},
     device::{Bo, PREP_READ, PREP_WRITE},
-    regs::{DE_FORMAT_A8R8G8B8, DE_FORMAT_X8R8G8B8},
+    regs::{DE_FORMAT_A8R8G8B8, DE_FORMAT_X8R8G8B8, VIVS_DE_SRC_STRIDE_STRIDE__MASK},
 };
 
 /// Largest width or height the 2D core addresses.
@@ -19,6 +23,8 @@ pub(crate) const MAX_DIM: u32 = 8192;
 /// Row alignment of the BOs this renderer allocates for memory imports.
 pub(crate) const MEM_STRIDE_ALIGN: u32 = 64;
 const BPP: u32 = 4;
+/// Largest stride the 18-bit `DE_SRC_STRIDE` / `DE_DEST_STRIDE` fields hold.
+pub(crate) const MAX_STRIDE: u32 = VIVS_DE_SRC_STRIDE_STRIDE__MASK;
 
 /// Pixel formats the 2D core reads and writes in this renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +90,18 @@ fn tile_size(tiling: Tiling) -> (u32, u32) {
     }
 }
 
+/// The stride fits the stride registers and, for tiled layouts, is a whole number of tiles
+/// (tile width × 4 bytes: 16 for `VIVANTE_TILED`, 256 for `VIVANTE_SUPER_TILED`).
+fn check_stride(tiling: Tiling, stride: u32) -> Result<(), EtnaError> {
+    if stride > MAX_STRIDE {
+        return Err(EtnaError::BadLayout("stride above the 18-bit stride field"));
+    }
+    if !stride.is_multiple_of(tile_size(tiling).0 * BPP) {
+        return Err(EtnaError::BadLayout("tiled stride not a whole number of tiles"));
+    }
+    Ok(())
+}
+
 /// Width and height as `u32`, both in `1..=MAX_DIM`.
 pub(crate) fn check_size(width: i32, height: i32) -> Result<(u32, u32), EtnaError> {
     if width < 1 || height < 1 {
@@ -104,11 +122,18 @@ pub(crate) fn validate_dmabuf(d: &Dmabuf) -> Result<(PixFormat, Tiling), EtnaErr
         return Err(EtnaError::BadLayout("not one plane"));
     }
     let tiling = tiling_of(modifier).ok_or(EtnaError::UnsupportedModifier(modifier.into()))?;
+    // Y-inverted (phase 4) and interlaced buffers would be drawn wrongly: reject them.
+    if d.flags()
+        .intersects(DmabufFlags::Y_INVERT | DmabufFlags::INTERLACED | DmabufFlags::BOTTOM_FIRST)
+    {
+        return Err(EtnaError::Unsupported("y-inverted or interlaced dmabuf"));
+    }
     let stride = d.strides().next().unwrap_or(0);
     let offset = d.offsets().next().unwrap_or(0);
     if !stride.is_multiple_of(4) || !offset.is_multiple_of(4) {
         return Err(EtnaError::BadLayout("stride or offset not a multiple of 4"));
     }
+    check_stride(tiling, stride)?;
     let size = d.size();
     let (width, _) = check_size(size.w, size.h)?;
     if (stride as u64) < width as u64 * BPP as u64 {
@@ -127,6 +152,7 @@ pub(crate) fn check_fits(
     stride: u32,
     bo_size: u32,
 ) -> Result<(), EtnaError> {
+    check_stride(tiling, stride)?;
     let (tw, th) = tile_size(tiling);
     let (pw, ph) = (
         width.next_multiple_of(tw) as u64,
@@ -502,5 +528,62 @@ mod tests {
                 (Fourcc::Xrgb8888, Modifier::Linear)
             ]
         );
+    }
+
+    #[test]
+    fn import_rejects_y_invert_interlaced_bottom_first() {
+        for flags in [
+            DmabufFlags::Y_INVERT,
+            DmabufFlags::INTERLACED,
+            DmabufFlags::BOTTOM_FIRST,
+        ] {
+            let fd =
+                Arc::new(rustix::fs::memfd_create("etna-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap());
+            let mut b = Dmabuf::builder((64, 64), Fourcc::Argb8888, Modifier::Linear, flags);
+            b.add_plane(fd, 0, 256);
+            assert!(
+                matches!(
+                    validate_dmabuf(&b.build().unwrap()),
+                    Err(EtnaError::Unsupported(_))
+                ),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_rejects_stride_above_18_bits() {
+        let d = buf(Fourcc::Argb8888, Modifier::Linear, 1, 64, 4, 0x40000);
+        assert!(matches!(validate_dmabuf(&d), Err(EtnaError::BadLayout(_))));
+        let d = buf(Fourcc::Argb8888, Modifier::Linear, 1, 64, 4, 0x3fffc);
+        assert!(validate_dmabuf(&d).is_ok());
+        // Every surface (import, bind, memory upload) goes through check_fits.
+        assert!(check_fits(Tiling::Linear, 64, 4, 0, 0x40000, u32::MAX).is_err());
+        assert!(check_fits(Tiling::Linear, 64, 4, 0, 0x3fffc, u32::MAX).is_ok());
+    }
+
+    #[test]
+    fn import_rejects_tiled_stride_not_whole_tiles() {
+        // VIVANTE_TILED: 4 px x 4 B = 16-byte multiple.
+        let d = buf(Fourcc::Argb8888, Modifier::Vivante_tiled, 1, 64, 64, 260);
+        assert!(matches!(validate_dmabuf(&d), Err(EtnaError::BadLayout(_))));
+        assert!(check_fits(Tiling::Tiled, 64, 64, 0, 260, 1 << 20).is_err());
+        // VIVANTE_SUPER_TILED: 64 px x 4 B = 256-byte multiple.
+        let d = buf(Fourcc::Argb8888, SUPER, 1, 1080, 1240, 4352 + 16);
+        assert!(matches!(validate_dmabuf(&d), Err(EtnaError::BadLayout(_))));
+        assert!(check_fits(Tiling::SuperTiled, 1080, 1240, 0, 4352 + 16, 8 << 20).is_err());
+        // Mesa's 1080x1240 stride 4352 passes in both tiled layouts.
+        assert!(
+            validate_dmabuf(&buf(
+                Fourcc::Argb8888,
+                Modifier::Vivante_tiled,
+                1,
+                1080,
+                1240,
+                4352
+            ))
+            .is_ok()
+        );
+        assert!(validate_dmabuf(&argb(SUPER)).is_ok());
     }
 }
