@@ -10,6 +10,7 @@ use super::device::Bo;
 use super::filter::{bilinear_kernel_3tap, vr_axis};
 use super::regs::*;
 use super::surface::MAX_DIM;
+use crate::utils::{Physical, Rectangle, Size, Transform};
 
 pub use super::regs::{
     VIVS_GL_FLUSH_CACHE as GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_PE2D as GL_FLUSH_CACHE_PE2D,
@@ -390,6 +391,80 @@ impl CmdBuf {
         }
     }
 
+    /// 1:1 copy or blend of `src` into `dst` with `transform`, one `(src rect, dst rect)` pair at
+    /// a time: source pixel `p` of a pair (relative to its src rect `s`) lands on
+    /// `d.loc + transform.transform_rect_in(p, &s.size)`.
+    ///
+    /// Each pair must satisfy `d.size == transform.transform_size(s.size)` and lie inside both
+    /// surfaces; any other pair is a caller bug, dropped (with a `debug_assert!`) rather than
+    /// clipped, since a clipped rotated pair would need its source moved by the transform.
+    /// `Transform::Normal` emits exactly what [`Self::blit`] emits.
+    ///
+    /// Programming (found on the Comet's GC520L, phase 4): a BIT_BLT with `ROT_ANGLE.SRC` and
+    /// `ROT_ANGLE.SRC_MIRROR`, `*_ROTATION_CONFIG.ROTATION` disabled and the rotation width/height
+    /// the surface size. The core reads the source as if the whole surface were first rotated by
+    /// `SRC` (`ROT90` is smithay's `_270`, `ROT270` its `_90`), takes the `SRC_SIZE` rect at
+    /// `SRC_ORIGIN` of that rotated surface, and mirrors it within that rect. So every transform
+    /// is a rotation `r` then a mirror: `SRC_ORIGIN = r.transform_rect_in(s, &src.size).loc`,
+    /// `SRC_SIZE = d.size`.
+    ///
+    /// Every non-`Normal` op ends with cs2d's full barrier (the next op changes the rotation
+    /// state), and has one between consecutive pairs: measured on the Comet, a rotated BIT_BLT
+    /// pair drawn right after another without a stall reads one source row too many and writes
+    /// it one column outside its DRAW_2D rect. Weston MR !1622 saw artefacts between mirrored
+    /// rects too.
+    pub(crate) fn blit_transformed(
+        &mut self,
+        dst: &SurfDesc,
+        src: &SurfDesc,
+        blend: Blend,
+        transform: Transform,
+        pairs: &[(Rect, Rect)],
+    ) {
+        let (sb, db) = (src.bounds(), dst.bounds());
+        let surf_size: Size<i32, Physical> = (sb.w, sb.h).into();
+        let pairs: Vec<(Rect, Rect)> = pairs
+            .iter()
+            .copied()
+            .filter(|(s, d)| {
+                let size = transform.transform_size(Size::<i32, Physical>::from((s.w, s.h)));
+                let ok = !s.is_empty() && sb.contains(s) && db.contains(d) && (d.w, d.h) == (size.w, size.h);
+                debug_assert!(
+                    ok,
+                    "blit_transformed {transform:?}: pair {s:?} -> {d:?} breaks the size relation or \
+                     leaves the {}x{} source or {}x{} target",
+                    src.width, src.height, dst.width, dst.height
+                );
+                ok
+            })
+            .collect();
+        if transform == Transform::Normal {
+            return self.blit(dst, src, blend, &pairs);
+        }
+        let (rotation, mode, mirror) = hw_rotation(transform);
+        let rot_angle = VIVS_DE_ROT_ANGLE_SRC(mode)
+            | VIVS_DE_ROT_ANGLE_DST(DE_ROT_MODE_ROT0)
+            | VIVS_DE_ROT_ANGLE_SRC_MIRROR(mirror)
+            | VIVS_DE_ROT_ANGLE_DST_MIRROR(DE_MIRROR_MODE_NONE);
+        for chunk in pairs.chunks(OP_RECTS_MAX) {
+            self.dst_block_rot(dst, VIVS_DE_DEST_CONFIG_COMMAND_BIT_BLT, rot_angle);
+            self.src_block(src);
+            self.blend_block(blend, src.has_alpha);
+            for (k, (s, d)) in chunk.iter().enumerate() {
+                if k > 0 {
+                    self.stall_barrier();
+                }
+                let r = rotation.transform_rect_in(
+                    Rectangle::<i32, Physical>::new((s.x, s.y).into(), (s.w, s.h).into()),
+                    &surf_size,
+                );
+                self.src_rect(&Rect::new(r.loc.x, r.loc.y, d.w, d.h));
+                self.draw_rects(std::slice::from_ref(d));
+            }
+            self.finish_vr_op();
+        }
+    }
+
     /// cs2d's full `cs_barrier` as an op of its own: everything before it has written memory
     /// before anything after it runs. Between a de-tile blit and the filter op reading its target,
     /// as phase 0's probes ran them.
@@ -476,7 +551,13 @@ impl CmdBuf {
     }
 
     /// cs_dst: ROP, PE, tiling, rotation and full-target clip state, then the target itself.
+    /// No rotation or mirror: `ROT_ANGLE` = 0 writes every field (no mask bit set).
     fn dst_block(&mut self, dst: &SurfDesc, command: u32) {
+        self.dst_block_rot(dst, command, 0);
+    }
+
+    /// [`Self::dst_block`] with `rot_angle` as the `ROT_ANGLE` value.
+    fn dst_block_rot(&mut self, dst: &SurfDesc, command: u32, rot_angle: u32) {
         debug_assert_eq!(dst.tiling, Tiling::Linear, "render targets are LINEAR");
         debug_assert!(dst.stride.is_multiple_of(4) && dst.offset.is_multiple_of(4));
         debug_assert!(
@@ -518,10 +599,7 @@ impl CmdBuf {
                 | VIVS_DE_DEST_CONFIG_TILED_DISABLE
                 | VIVS_DE_DEST_CONFIG_MINOR_TILED_DISABLE,
         );
-        self.state(
-            VIVS_DE_ROT_ANGLE,
-            VIVS_DE_ROT_ANGLE_SRC(DE_ROT_MODE_ROT0) | VIVS_DE_ROT_ANGLE_DST(DE_ROT_MODE_ROT0),
-        );
+        self.state(VIVS_DE_ROT_ANGLE, rot_angle);
     }
 
     /// cs_src without the origin and size (see [`Self::src_rect`]).
@@ -694,6 +772,13 @@ impl CmdBuf {
     /// ran on hardware had this stall after it (`vr_pass`); Q4's no-barrier result covered only
     /// DRAW_2D chains, not a VR kick followed by the next op's state loads.
     fn finish_vr_op(&mut self) {
+        self.stall_barrier();
+        self.end_op();
+    }
+
+    /// cs2d's `cs_barrier` inside an op: three writes to state 0x4, the PE2D flush, then
+    /// SEMAPHORE and STALL FE→PE.
+    fn stall_barrier(&mut self) {
         // Weston MR !1622 / the spike: writes to state 0x4 before the flush.
         for _ in 0..3 {
             self.state(1 << 2, 0);
@@ -705,7 +790,23 @@ impl CmdBuf {
         );
         self.push(VIV_FE_STALL_HEADER_OP_STALL);
         self.push(VIV_FE_STALL_TOKEN_FROM(SYNC_RECIPIENT_FE) | VIV_FE_STALL_TOKEN_TO(SYNC_RECIPIENT_PE));
-        self.end_op();
+    }
+}
+
+/// A transform as the core runs it: the rotation `r` (smithay's) of the whole source, its
+/// `ROT_ANGLE.SRC` mode, then the `SRC_MIRROR` within the source rect, so that
+/// `t = mirror ∘ r`. Measured on the GC520L: `ROT90` turns the source the way smithay's `_270`
+/// does, `ROT270` as `_90`; `MIRROR_X` is `Flipped`, `MIRROR_Y` is `Flipped180`.
+fn hw_rotation(t: Transform) -> (Transform, u32, u32) {
+    match t {
+        Transform::Normal => (Transform::Normal, DE_ROT_MODE_ROT0, DE_MIRROR_MODE_NONE),
+        Transform::_90 => (Transform::_90, DE_ROT_MODE_ROT270, DE_MIRROR_MODE_NONE),
+        Transform::_180 => (Transform::_180, DE_ROT_MODE_ROT180, DE_MIRROR_MODE_NONE),
+        Transform::_270 => (Transform::_270, DE_ROT_MODE_ROT90, DE_MIRROR_MODE_NONE),
+        Transform::Flipped => (Transform::Normal, DE_ROT_MODE_ROT0, DE_MIRROR_MODE_MIRROR_X),
+        Transform::Flipped90 => (Transform::_90, DE_ROT_MODE_ROT270, DE_MIRROR_MODE_MIRROR_Y),
+        Transform::Flipped180 => (Transform::Normal, DE_ROT_MODE_ROT0, DE_MIRROR_MODE_MIRROR_Y),
+        Transform::Flipped270 => (Transform::_270, DE_ROT_MODE_ROT90, DE_MIRROR_MODE_MIRROR_Y),
     }
 }
 
@@ -1774,6 +1875,257 @@ mod tests {
         oversize_filter(&mut c, 16, 10002, 16, 1000);
         oversize_filter(&mut c, 16, 100, 8193, 4);
         assert!(c.is_empty());
+    }
+
+    // --- transformed blit ------------------------------------------------------------------
+
+    const ALL_TRANSFORMS: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
+    /// `(src rect, dst rect)` for source rect `s` of a `sw`×`sh` source drawn with `t`, the
+    /// whole transformed source placed at `at`.
+    fn tpair(t: Transform, sw: i32, sh: i32, s: Rect, at: (i32, i32)) -> (Rect, Rect) {
+        let r = t.transform_rect_in(
+            crate::utils::Rectangle::<i32, crate::utils::Physical>::new((s.x, s.y).into(), (s.w, s.h).into()),
+            &(sw, sh).into(),
+        );
+        (s, Rect::new(at.0 + r.loc.x, at.1 + r.loc.y, r.size.w, r.size.h))
+    }
+
+    fn stalls(cmds: &[Cmd]) -> usize {
+        cmds.iter().filter(|c| matches!(c, Cmd::Stall { .. })).count()
+    }
+
+    #[test]
+    fn blit_transformed_normal_matches_blit() {
+        let pairs = [
+            (R, R),
+            (Rect::new(0, 0, 64, 64), Rect::new(30, 10, 64, 64)),
+            (Rect::new(40, 2, 7, 3), Rect::new(1, 70, 7, 3)),
+        ];
+        for blend in [Blend::Copy, Blend::Over { global_alpha: 153 }] {
+            for tiling in [Tiling::Linear, Tiling::SuperTiled] {
+                let mut a = CmdBuf::new_for_test();
+                a.blit(&dst(), &src(tiling), blend, &pairs);
+                let mut b = CmdBuf::new_for_test();
+                b.blit_transformed(&dst(), &src(tiling), blend, Transform::Normal, &pairs);
+                assert_eq!(a.words, b.words);
+                assert_eq!(a.relocs, b.relocs);
+                assert_eq!(a.op_ends, b.op_ends);
+            }
+        }
+    }
+
+    #[test]
+    fn blit_transformed_emits_rotation_and_barrier() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::Linear);
+        let pair = tpair(Transform::_90, 64, 64, Rect::new(2, 3, 16, 8), (5, 6));
+        c.blit_transformed(&dst(), &s, Blend::Copy, Transform::_90, &[pair]);
+        assert_eq!(c.op_ends, vec![c.words.len()]);
+        let cmds = decode_op(&c, 0);
+        let first_draw = cmds.iter().position(|c| matches!(c, Cmd::Draw { .. })).unwrap();
+        let rot = last_write(&cmds[..first_draw], VIVS_DE_ROT_ANGLE);
+        // Measured on the GC520L: the core's ROT90 maps pixels as smithay's `_270`, so `_90`
+        // (src (x, y) -> dst (h-1-y, x), `transform_rect_in`) is ROT270.
+        assert_eq!(rot & VIVS_DE_ROT_ANGLE_SRC__MASK, DE_ROT_MODE_ROT270);
+        // Every field written (no mask bit), destination unrotated.
+        assert_eq!(
+            rot & (VIVS_DE_ROT_ANGLE_SRC_MASK
+                | VIVS_DE_ROT_ANGLE_DST_MASK
+                | VIVS_DE_ROT_ANGLE_SRC_MIRROR_MASK
+                | VIVS_DE_ROT_ANGLE_DST_MIRROR_MASK
+                | VIVS_DE_ROT_ANGLE_DST__MASK
+                | VIVS_DE_ROT_ANGLE_SRC_MIRROR__MASK
+                | VIVS_DE_ROT_ANGLE_DST_MIRROR__MASK),
+            0
+        );
+        assert_eq!(draw_counts(&cmds), vec![1]);
+        assert!(c.words.ends_with(&cs2d_barrier_words()));
+        assert_eq!(stalls(&cmds), 1);
+    }
+
+    #[test]
+    fn blit_transformed_barriers_between_pairs() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::Linear);
+        let pairs: Vec<(Rect, Rect)> = [
+            Rect::new(0, 0, 10, 10),
+            Rect::new(20, 0, 5, 30),
+            Rect::new(0, 40, 64, 4),
+        ]
+        .into_iter()
+        .map(|r| tpair(Transform::Flipped, 64, 64, r, (0, 0)))
+        .collect();
+        c.blit_transformed(&dst(), &s, Blend::Copy, Transform::Flipped, &pairs);
+        assert_eq!(c.op_ends.len(), 1);
+        let cmds = decode_op(&c, 0);
+        assert_eq!(stalls(&cmds), 3);
+        // draw, barrier, draw, barrier, draw, barrier.
+        let seq: Vec<char> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Draw { .. } => Some('d'),
+                Cmd::Stall { .. } => Some('s'),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seq, vec!['d', 's', 'd', 's', 'd', 's']);
+        assert!(c.words.ends_with(&cs2d_barrier_words()));
+        let rot = writes(&cmds, VIVS_DE_ROT_ANGLE);
+        assert_eq!(
+            *rot.last().unwrap(),
+            VIVS_DE_ROT_ANGLE_SRC(DE_ROT_MODE_ROT0) | VIVS_DE_ROT_ANGLE_SRC_MIRROR(DE_MIRROR_MODE_MIRROR_X)
+        );
+        // Unmirrored rotations need one between pairs as well (a rotated BIT_BLT overruns its
+        // rect otherwise, measured on the Comet).
+        let mut c = CmdBuf::new_for_test();
+        let pairs: Vec<(Rect, Rect)> = [
+            Rect::new(0, 0, 10, 10),
+            Rect::new(20, 0, 5, 30),
+            Rect::new(0, 40, 64, 4),
+        ]
+        .into_iter()
+        .map(|r| tpair(Transform::_180, 64, 64, r, (0, 0)))
+        .collect();
+        c.blit_transformed(&dst(), &s, Blend::Copy, Transform::_180, &pairs);
+        let cmds = decode_op(&c, 0);
+        assert_eq!(stalls(&cmds), 3);
+        assert_eq!(draw_counts(&cmds), vec![1, 1, 1]);
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn blit_transformed_refuses_out_of_bounds_pairs() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::Linear);
+        for t in ALL_TRANSFORMS {
+            // Hanging off the 64-wide source.
+            let size = t.transform_size(Size::<i32, Physical>::from((10, 5)));
+            let off = (Rect::new(60, 0, 10, 5), Rect::new(0, 0, size.w, size.h));
+            // Hanging off the 100x80 target.
+            let off_dst = tpair(t, 64, 64, Rect::new(0, 0, 10, 5), (95, 78));
+            c.blit_transformed(&dst(), &s, Blend::Copy, t, &[off, off_dst]);
+        }
+        // 10x5 -> 10x5 breaks the size relation under a quarter turn.
+        let wrong = (Rect::new(0, 0, 10, 5), Rect::new(0, 0, 10, 5));
+        c.blit_transformed(&dst(), &s, Blend::Copy, Transform::_90, &[wrong]);
+        c.blit_transformed(&dst(), &s, Blend::Copy, Transform::Flipped270, &[wrong]);
+        let cmds = decode(&c.words, 0);
+        assert!(draw_counts(&cmds).is_empty());
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "blit_transformed")]
+    fn blit_transformed_out_of_bounds_panics_in_debug() {
+        let mut c = CmdBuf::new_for_test();
+        let wrong = (Rect::new(0, 0, 10, 5), Rect::new(0, 0, 10, 5));
+        c.blit_transformed(
+            &dst(),
+            &src(Tiling::Linear),
+            Blend::Copy,
+            Transform::_90,
+            &[wrong],
+        );
+    }
+
+    #[test]
+    fn every_op_resets_rotation() {
+        for t in ALL_TRANSFORMS {
+            let mut c = CmdBuf::new_for_test();
+            let s = src(Tiling::Linear);
+            let pair = tpair(t, 64, 64, Rect::new(0, 0, 20, 10), (0, 0));
+            c.blit_transformed(&dst(), &s, Blend::Over { global_alpha: 99 }, t, &[pair]);
+            c.blit(&dst(), &s, Blend::Copy, &[(R, R)]);
+            c.clear(&dst(), 0, &[R]);
+            c.stretch(
+                &dst(),
+                &s,
+                Blend::Copy,
+                Rect::new(0, 0, 8, 8),
+                Rect::new(0, 0, 40, 40),
+                &[R],
+            );
+            c.filter(
+                &dst(),
+                &s,
+                Blend::Copy,
+                (0.0, 0.0, 64.0, 64.0),
+                Rect::new(0, 0, 32, 32),
+                s.bounds(),
+                &[R],
+            );
+            assert_eq!(c.op_ends.len(), 5, "{t:?}");
+            for op in 1..5 {
+                let cmds = decode_op(&c, op);
+                let first_draw = cmds
+                    .iter()
+                    .position(|c| {
+                        matches!(c, Cmd::Draw { .. })
+                            || matches!(
+                                c,
+                                Cmd::State {
+                                    addr: VIVS_DE_VR_CONFIG,
+                                    ..
+                                }
+                            )
+                    })
+                    .unwrap();
+                // ROT0, no mirror, every field written.
+                assert_eq!(
+                    last_write(&cmds[..first_draw], VIVS_DE_ROT_ANGLE),
+                    0,
+                    "{t:?} op {op}"
+                );
+                // Rotation sizes re-emitted (the VR reads none but resets the source config).
+                assert_eq!(
+                    writes(&cmds, VIVS_DE_DEST_ROTATION_CONFIG).len(),
+                    1,
+                    "{t:?} op {op}"
+                );
+                assert_eq!(
+                    writes(&cmds, VIVS_DE_DEST_ROTATION_HEIGHT).len(),
+                    1,
+                    "{t:?} op {op}"
+                );
+            }
+            // The blit and stretch re-emit the source's rotation sizes with the legacy enable off.
+            for op in [1, 3] {
+                let cmds = decode_op(&c, op);
+                assert_eq!(
+                    last_write(&cmds, VIVS_DE_SRC_ROTATION_CONFIG),
+                    VIVS_DE_SRC_ROTATION_CONFIG_WIDTH(64)
+                );
+                assert_eq!(last_write(&cmds, VIVS_DE_SRC_ROTATION_HEIGHT), 64);
+            }
+        }
+    }
+
+    #[test]
+    fn blit_transformed_words_are_aligned() {
+        let mut c = CmdBuf::new_for_test();
+        let s = src(Tiling::Tiled);
+        for t in ALL_TRANSFORMS {
+            let pairs: Vec<(Rect, Rect)> = [Rect::new(0, 0, 9, 7), Rect::new(10, 20, 30, 3)]
+                .into_iter()
+                .map(|r| tpair(t, 64, 64, r, (1, 2)))
+                .collect();
+            c.blit_transformed(&dst(), &s, Blend::Over { global_alpha: 10 }, t, &pairs);
+        }
+        assert_eq!(c.op_ends.len(), 8);
+        assert!(c.words.len().is_multiple_of(2));
+        assert!(c.op_ends.iter().all(|e| e.is_multiple_of(2)));
+        decode(&c.words, 0);
     }
 
     #[test]

@@ -154,6 +154,62 @@ impl Img {
     }
 }
 
+/// What a transformed blit of all of `src` with `t` writes: source pixel `p` lands at
+/// `t.transform_rect_in(p, &src.size)` (never `transform_point_in`, which disagrees for
+/// `Flipped90`/`Flipped270`).
+pub fn ref_transform(src: &Img, t: smithay::utils::Transform) -> Img {
+    use smithay::utils::{Physical, Rectangle, Size};
+    let area: Size<i32, Physical> = (src.w as i32, src.h as i32).into();
+    let size = t.transform_size(area);
+    let mut out = Img::filled(size.w as usize, size.h as usize, 0);
+    for y in 0..src.h {
+        for x in 0..src.w {
+            let r = t.transform_rect_in(
+                Rectangle::<i32, Physical>::new((x as i32, y as i32).into(), (1, 1).into()),
+                &area,
+            );
+            out.put(r.loc.x as usize, r.loc.y as usize, src.get(x, y));
+        }
+    }
+    out
+}
+
+/// Rect `(x, y, w, h)` of a `w`×`h` area mapped by `t` (`transform_rect_in`).
+pub fn transform_rect(
+    t: smithay::utils::Transform,
+    r: (i32, i32, i32, i32),
+    area: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    use smithay::utils::{Physical, Rectangle, Size};
+    let area: Size<i32, Physical> = area.into();
+    let o = t.transform_rect_in(
+        Rectangle::<i32, Physical>::new((r.0, r.1).into(), (r.2, r.3).into()),
+        &area,
+    );
+    (o.loc.x, o.loc.y, o.size.w, o.size.h)
+}
+
+/// The inverse of `t` under `transform_rect_in`. Not `Transform::invert`, which pairs
+/// `Flipped90` with `Flipped270` (the `transform_point_in` view); as rect maps both are their
+/// own inverse.
+pub fn rect_inverse(t: smithay::utils::Transform) -> smithay::utils::Transform {
+    use smithay::utils::Transform;
+    match t {
+        Transform::_90 => Transform::_270,
+        Transform::_270 => Transform::_90,
+        t => t,
+    }
+}
+
+/// A `w`×`h` image with a distinct opaque colour per pixel (up to 2^24 pixels). [`palette`]
+/// repeats every 256 entries; this multiplies the index by an odd constant mod 2^24, which is a
+/// bijection, so neighbours still differ in every channel.
+pub fn unique(w: usize, h: usize) -> Img {
+    Img::new(w, h, |x, y| {
+        0xff00_0000 | ((y * w + x) as u32).wrapping_mul(0x9e_3779) & 0xff_ffff
+    })
+}
+
 /// Assert that `got` matches `want` within `tol` per channel wherever `check(x, y)` holds.
 #[track_caller]
 pub fn assert_close_where(got: &Img, want: &Img, tol: u8, what: &str, check: impl Fn(usize, usize) -> bool) {

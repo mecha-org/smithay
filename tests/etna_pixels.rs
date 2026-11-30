@@ -18,7 +18,7 @@ use smithay::{
             sync::Fence,
         },
     },
-    utils::Rectangle,
+    utils::{Rectangle, Transform},
 };
 
 use etna_util::{Img, skip};
@@ -1804,6 +1804,315 @@ fn filter_blit_filter_in_one_submit() {
     let f2 = etna_util::ref_scale_bilinear_hw(&a, (8.0, 8.0, 16.0, 12.0), 32, 24);
     want.blend_from(&f2, false, (0, 0, 32, 24), (58, 8), 255, false);
     etna_util::assert_close(&got, &want, 3, "filter -> blit -> filter");
+}
+
+// --- transformed 1:1 blits ------------------------------------------------------------------
+
+const ALL_TRANSFORMS: [Transform; 8] = [
+    Transform::Normal,
+    Transform::_90,
+    Transform::_180,
+    Transform::_270,
+    Transform::Flipped,
+    Transform::Flipped90,
+    Transform::Flipped180,
+    Transform::Flipped270,
+];
+
+/// Alpha 0: never a colour of `etna_util::unique`, which is opaque.
+const T_SENTINEL: u32 = 0x0012_3456;
+/// Margin around the transformed image in the target, to catch writes outside its rect.
+const T_MARGIN: i32 = 5;
+const T_SRC: (i32, i32) = (37, 23);
+/// Three disjoint damage rects of the 37×23 source.
+const T_DAMAGE: [(i32, i32, i32, i32); 3] = [(0, 0, 10, 7), (12, 9, 20, 10), (33, 18, 4, 5)];
+
+/// Size of the target for a `t`-transformed `T_SRC`: the transformed size plus the margins.
+fn t_target(t: Transform) -> (usize, usize) {
+    let (_, _, w, h) = etna_util::transform_rect(t, (0, 0, T_SRC.0, T_SRC.1), T_SRC);
+    ((w + 2 * T_MARGIN) as usize, (h + 2 * T_MARGIN) as usize)
+}
+
+/// Blit source rects `rects` of a `T_SRC` source `src` into `dst` with `t`, the whole
+/// transformed source placed at the margin.
+fn emit_transformed(
+    cmd: &mut CmdBuf,
+    dst: &test_support::TestSurf,
+    src: &test_support::TestSurf,
+    global_alpha: Option<u8>,
+    t: Transform,
+    rects: &[(i32, i32, i32, i32)],
+) {
+    let pairs: Vec<_> = rects
+        .iter()
+        .map(|&r| {
+            let (x, y, w, h) = etna_util::transform_rect(t, r, T_SRC);
+            (r, (x + T_MARGIN, y + T_MARGIN, w, h))
+        })
+        .collect();
+    test_support::blit_transformed(cmd, dst, src, global_alpha, t, &pairs);
+}
+
+/// `bg` with the parts of `ref_transform(src, t)` that `rects` (source rects) map to copied in
+/// at the margin.
+fn t_expected(bg: &Img, src: &Img, t: Transform, rects: &[(i32, i32, i32, i32)]) -> Img {
+    let full = etna_util::ref_transform(src, t);
+    let mut want = bg.clone();
+    for &r in rects {
+        let (x, y, w, h) = etna_util::transform_rect(t, r, T_SRC);
+        want.blend_from(
+            &full,
+            false,
+            (x, y, w, h),
+            (x + T_MARGIN, y + T_MARGIN),
+            255,
+            false,
+        );
+    }
+    want
+}
+
+/// The source rects whose `t`-transformed rects are 8 adjacent columns (or rows) of the
+/// transformed `T_SRC`, checked against the CPU model's map.
+fn t_strips(t: Transform, columns: bool) -> Vec<(i32, i32, i32, i32)> {
+    let (_, _, dw, dh) = etna_util::transform_rect(t, (0, 0, T_SRC.0, T_SRC.1), T_SRC);
+    let n = if columns { dw } else { dh };
+    (0..8)
+        .map(|i| {
+            let (a, b) = (i * n / 8, (i + 1) * n / 8);
+            let d = if columns {
+                (a, 0, b - a, dh)
+            } else {
+                (0, a, dw, b - a)
+            };
+            let s = etna_util::transform_rect(etna_util::rect_inverse(t), d, (dw, dh));
+            assert_eq!(etna_util::transform_rect(t, s, T_SRC), d, "{t:?}");
+            s
+        })
+        .collect()
+}
+
+/// One submit of `rects` of `src` blitted with `t` onto a fresh copy of `bg`; the result.
+fn t_run(
+    dev: &mut Device,
+    src: impl Fn(&mut CmdBuf) -> test_support::TestSurf,
+    bg: &Img,
+    global_alpha: Option<u8>,
+    t: Transform,
+    rects: &[(i32, i32, i32, i32)],
+) -> Img {
+    let d_bo = bo_with(dev, bg);
+    let mut cmd = CmdBuf::default();
+    let d = test_support::linear_argb(&mut cmd, &d_bo, bg.w as u32, bg.h as u32);
+    let s = src(&mut cmd);
+    emit_transformed(&mut cmd, &d, &s, global_alpha, t, rects);
+    dev.submit(&cmd).unwrap().wait().unwrap();
+    read_bo(&d_bo, bg.w, bg.h)
+}
+
+/// All 8 transforms of a unique-colour-per-pixel LINEAR source: the whole rect, then three
+/// disjoint damage pairs, each bit-exact to the CPU model (`transform_rect_in` per pixel).
+#[test]
+fn transformed_blit_all_8_linear() {
+    let Some(_r) = etna_util::renderer() else {
+        return skip();
+    };
+    let mut dev = etna_util::device().unwrap();
+    let img = etna_util::unique(T_SRC.0 as usize, T_SRC.1 as usize);
+    let s_bo = bo_with(&dev, &img);
+    let src = |c: &mut CmdBuf| test_support::linear_argb(c, &s_bo, T_SRC.0 as u32, T_SRC.1 as u32);
+    for t in ALL_TRANSFORMS {
+        let (tw, th) = t_target(t);
+        let bg = Img::filled(tw, th, T_SENTINEL);
+        let whole = [(0, 0, T_SRC.0, T_SRC.1)];
+        // And 8 adjacent strips of the target, 8 pairs in one op.
+        let strips = t_strips(t, true);
+        for (what, rects) in [
+            ("whole", &whole[..]),
+            ("damage", &T_DAMAGE[..]),
+            ("8 strips", &strips[..]),
+        ] {
+            let got = t_run(&mut dev, src, &bg, None, t, rects);
+            let want = t_expected(&bg, &img, t, rects);
+            etna_util::assert_close(&got, &want, 0, &format!("{t:?} {what}"));
+        }
+    }
+}
+
+/// The same image as TILED and SUPER_TILED (drawn by GLES), all 8 transforms, whole and
+/// damage: bit-exact to the LINEAR result.
+#[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
+#[test]
+fn transformed_blit_tiled_sources() {
+    use smithay::backend::{allocator::Modifier, renderer::ImportDma};
+    let Some(mut r) = etna_util::renderer() else {
+        return skip();
+    };
+    let img = etna_util::unique(T_SRC.0 as usize, T_SRC.1 as usize);
+    let px_rects: Vec<_> = (0..img.h)
+        .flat_map(|y| (0..img.w).map(move |x| (x, y)))
+        .map(|(x, y)| (x as i32, y as i32, 1, 1, img.get(x, y)))
+        .collect();
+    let mut texs = Vec::new();
+    let mut bufs = Vec::new();
+    for modifier in [Modifier::Vivante_tiled, Modifier::Vivante_super_tiled] {
+        let buf = etna_util::gles_pattern(modifier, T_SRC.0, T_SRC.1, &px_rects)
+            .unwrap_or_else(|e| panic!("{modifier:?} source: {e}"));
+        texs.push((modifier, r.import_dmabuf(&buf, None).unwrap()));
+        bufs.push(buf);
+    }
+    let dev = test_support::renderer_device(&mut r);
+    let s_bo = bo_with(dev, &img);
+    let linear = |c: &mut CmdBuf| test_support::linear_argb(c, &s_bo, T_SRC.0 as u32, T_SRC.1 as u32);
+    for t in ALL_TRANSFORMS {
+        let (tw, th) = t_target(t);
+        let bg = Img::filled(tw, th, T_SENTINEL);
+        let whole = [(0, 0, T_SRC.0, T_SRC.1)];
+        for (what, rects) in [("whole", &whole[..]), ("damage", &T_DAMAGE[..])] {
+            let want = t_run(dev, linear, &bg, None, t, rects);
+            etna_util::assert_close(
+                &want,
+                &t_expected(&bg, &img, t, rects),
+                0,
+                &format!("LINEAR {t:?} {what}"),
+            );
+            for (modifier, tex) in &texs {
+                let got = t_run(dev, |c| test_support::texture_surf(c, tex), &bg, None, t, rects);
+                etna_util::assert_close(&got, &want, 0, &format!("{modifier:?} {t:?} {what}"));
+            }
+        }
+    }
+}
+
+/// A translucent premultiplied source blended OVER with global alpha 153, all 8 transforms:
+/// within ±2 of the CPU OVER of the CPU-transformed source.
+#[test]
+fn transformed_blend_matches_model() {
+    let Some(_r) = etna_util::renderer() else {
+        return skip();
+    };
+    let mut dev = etna_util::device().unwrap();
+    let u = etna_util::unique(T_SRC.0 as usize, T_SRC.1 as usize);
+    let img = Img::new(u.w, u.h, |x, y| {
+        let al = 40 + ((x * 7 + y * 13) % 200) as u32;
+        let c = u.get(x, y);
+        let ch = |s: u32| ((c >> s) & 255) * al / 255;
+        al << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
+    });
+    let s_bo = bo_with(&dev, &img);
+    let src = |c: &mut CmdBuf| test_support::linear_argb(c, &s_bo, T_SRC.0 as u32, T_SRC.1 as u32);
+    for t in ALL_TRANSFORMS {
+        let (tw, th) = t_target(t);
+        let bg = Img::new(tw, th, |x, y| {
+            0xff00_0000 | ((x * 5) as u32) << 16 | ((y * 7) as u32) << 8 | 0x40
+        });
+        let got = t_run(&mut dev, src, &bg, Some(153), t, &[(0, 0, T_SRC.0, T_SRC.1)]);
+        let mut want = bg.clone();
+        etna_util::ref_over_premul_alpha(
+            &mut want,
+            &etna_util::ref_transform(&img, t),
+            (T_MARGIN, T_MARGIN),
+            153,
+        );
+        etna_util::assert_close(&got, &want, 2, &format!("{t:?} OVER 153"));
+    }
+}
+
+/// Mirrored draws of the target split into 8 adjacent strips (columns, then rows) are
+/// bit-exact to the single-rect draw: no seams or artefacts between mirrored rects.
+#[test]
+fn mirrored_multi_rect_seamless() {
+    let Some(_r) = etna_util::renderer() else {
+        return skip();
+    };
+    let mut dev = etna_util::device().unwrap();
+    let img = etna_util::unique(T_SRC.0 as usize, T_SRC.1 as usize);
+    let s_bo = bo_with(&dev, &img);
+    let src = |c: &mut CmdBuf| test_support::linear_argb(c, &s_bo, T_SRC.0 as u32, T_SRC.1 as u32);
+    for t in [Transform::Flipped, Transform::Flipped90] {
+        let (tw, th) = t_target(t);
+        let bg = Img::filled(tw, th, T_SENTINEL);
+        let whole = [(0, 0, T_SRC.0, T_SRC.1)];
+        let single = t_run(&mut dev, src, &bg, None, t, &whole);
+        etna_util::assert_close(
+            &single,
+            &t_expected(&bg, &img, t, &whole),
+            0,
+            &format!("{t:?} single"),
+        );
+        for columns in [true, false] {
+            let rects = t_strips(t, columns);
+            let got = t_run(&mut dev, src, &bg, None, t, &rects);
+            etna_util::assert_close(&got, &single, 0, &format!("{t:?} 8 strips, columns {columns}"));
+        }
+    }
+}
+
+/// A `_90` draw, then a Normal blit, in one submit and across two: the Normal one is upright,
+/// bit-exact (rotation state never leaks into the next op or job).
+#[test]
+fn rotation_does_not_leak() {
+    let Some(_r) = etna_util::renderer() else {
+        return skip();
+    };
+    let mut dev = etna_util::device().unwrap();
+    let img = etna_util::unique(T_SRC.0 as usize, T_SRC.1 as usize);
+    let s_bo = bo_with(&dev, &img);
+    let whole = [(0, 0, T_SRC.0, T_SRC.1)];
+    let (rw, rh) = t_target(Transform::_90);
+    let rot_bg = Img::filled(rw, rh, T_SENTINEL);
+    let (nw, nh) = t_target(Transform::Normal);
+    let norm_bg = Img::filled(nw, nh, T_SENTINEL);
+    let rot_want = t_expected(&rot_bg, &img, Transform::_90, &whole);
+    let norm_want = t_expected(&norm_bg, &img, Transform::Normal, &whole);
+    // (two submits, Normal first): the rotated op also starts cleanly after a plain blit.
+    for (two_submits, normal_first) in [(false, false), (true, false), (false, true)] {
+        let (rot_bo, norm_bo) = (bo_with(&dev, &rot_bg), bo_with(&dev, &norm_bg));
+        let mut cmd = CmdBuf::default();
+        let normal = |cmd: &mut CmdBuf| {
+            let s = test_support::linear_argb(cmd, &s_bo, T_SRC.0 as u32, T_SRC.1 as u32);
+            let nd = test_support::linear_argb(cmd, &norm_bo, nw as u32, nh as u32);
+            // Damage-sized pairs, so the plain blit is still drawing when the rotated op starts.
+            for &r in &T_DAMAGE {
+                test_support::blit(cmd, &nd, &s, None, r, (r.0 + T_MARGIN, r.1 + T_MARGIN, r.2, r.3));
+            }
+            test_support::blit(
+                cmd,
+                &nd,
+                &s,
+                None,
+                whole[0],
+                (T_MARGIN, T_MARGIN, T_SRC.0, T_SRC.1),
+            );
+        };
+        if normal_first {
+            normal(&mut cmd);
+        }
+        let s = test_support::linear_argb(&mut cmd, &s_bo, T_SRC.0 as u32, T_SRC.1 as u32);
+        let rd = test_support::linear_argb(&mut cmd, &rot_bo, rw as u32, rh as u32);
+        emit_transformed(&mut cmd, &rd, &s, None, Transform::_90, &T_DAMAGE);
+        emit_transformed(&mut cmd, &rd, &s, None, Transform::_90, &whole);
+        if two_submits {
+            dev.submit(&cmd).unwrap().wait().unwrap();
+            cmd = CmdBuf::default();
+        }
+        if !normal_first {
+            normal(&mut cmd);
+        }
+        dev.submit(&cmd).unwrap().wait().unwrap();
+        let what = match (two_submits, normal_first) {
+            (true, _) => "two submits",
+            (false, false) => "one submit",
+            (false, true) => "one submit, Normal first",
+        };
+        etna_util::assert_close(&read_bo(&rot_bo, rw, rh), &rot_want, 0, &format!("_90, {what}"));
+        etna_util::assert_close(
+            &read_bo(&norm_bo, nw, nh),
+            &norm_want,
+            0,
+            &format!("Normal after _90, {what}"),
+        );
+    }
 }
 
 // --- the hardware sampling model (host-only, no 2D core needed) -----------------------------

@@ -1017,6 +1017,32 @@ pub mod test_support {
         );
     }
 
+    /// The renderer's own device, to submit raw [`CmdBuf`]s that use its textures' BOs.
+    pub fn renderer_device(r: &mut super::EtnaRenderer) -> &mut Device {
+        &mut r.device
+    }
+
+    /// `tex` (any layout) as a source surface of a raw [`CmdBuf`].
+    pub fn texture_surf(cmd: &mut CmdBuf, tex: &super::EtnaTexture) -> TestSurf {
+        TestSurf(tex.surface.desc(cmd))
+    }
+
+    /// A `((x, y, w, h) in the source, (x, y, w, h) in the target)` pair.
+    pub type RectPair = ((i32, i32, i32, i32), (i32, i32, i32, i32));
+
+    /// `CmdBuf::blit_transformed` of `(src rect, dst rect)` pairs with transform `t`.
+    pub fn blit_transformed(
+        cmd: &mut CmdBuf,
+        dst: &TestSurf,
+        src: &TestSurf,
+        global_alpha: Option<u8>,
+        t: crate::utils::Transform,
+        pairs: &[RectPair],
+    ) {
+        let pairs: Vec<_> = pairs.iter().map(|&(s, d)| (rect(s), rect(d))).collect();
+        cmd.blit_transformed(&dst.0, &src.0, blend(global_alpha), t, &pairs);
+    }
+
     /// `CmdBuf::blit` of one `(src rect, dst rect)` pair.
     pub fn blit(
         cmd: &mut CmdBuf,
