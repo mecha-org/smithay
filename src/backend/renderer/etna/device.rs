@@ -8,6 +8,7 @@ use std::{
     },
     path::PathBuf,
     ptr::{self, NonNull},
+    sync::{Mutex, OnceLock},
 };
 
 use tracing::{debug, warn};
@@ -153,6 +154,7 @@ impl Device {
     /// Open the first 2D-only core of the etnaviv render node `fd`.
     pub fn new(fd: OwnedFd) -> Result<Device, EtnaError> {
         let lib = ffi::lib()?;
+        reserve_fd0();
         let mut d = Device {
             lib,
             fd,
@@ -274,20 +276,42 @@ impl Device {
         let mut out: i32 = -1;
         // SAFETY: stream is live; out outlives the call.
         unsafe { (lib.etna_cmd_stream_flush2)(self.stream, -1, &mut out) };
-        // libdrm reports a failed submit only by leaving req.fence_fd at 0, so an fd 0 must be checked.
-        if out < 0 || (out == 0 && !is_sync_file(out)) {
+        let Some(fd) = out_fence_fd(out) else {
             warn!(out, "etnaviv submit failed");
             return Err(EtnaError::Submit(out));
-        }
-        // SAFETY: on success the kernel handed us a fresh sync_file fd.
-        Ok(SyncFileFence(unsafe { OwnedFd::from_raw_fd(out) }))
+        };
+        // SAFETY: fd > 0, and `Device::new` keeps fd 0 occupied, so the kernel just installed it for us.
+        Ok(SyncFileFence(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 }
 
-fn is_sync_file(fd: i32) -> bool {
-    std::fs::read_link(format!("/proc/self/fd/{fd}"))
-        .map(|p| p.as_os_str() == "anon_inode:sync_file")
-        .unwrap_or(false)
+/// The fence fd `etna_cmd_stream_flush2` returned, or `None` if the submit failed.
+///
+/// libdrm reports a failed submit only by leaving the zero-initialised `req.fence_fd` at 0.
+/// [`reserve_fd0`] keeps fd 0 open, so a fresh fence can never be 0 and 0 always means failure.
+fn out_fence_fd(out: i32) -> Option<i32> {
+    (out > 0).then_some(out)
+}
+
+/// Make sure fd 0 is open (on `/dev/null` if it was closed), so the kernel never hands out 0 as
+/// a fence fd. The `/dev/null` fd is deliberately leaked for the life of the process.
+fn reserve_fd0() {
+    // SAFETY: fd 0 is only probed, not used or closed.
+    let fd0 = unsafe { BorrowedFd::borrow_raw(0) };
+    if rustix::io::fcntl_getfd(fd0) != Err(rustix::io::Errno::BADF) {
+        return;
+    }
+    // The lowest free fd is 0, so this lands there unless another thread raced us to it;
+    // either way fd 0 is open afterwards. Keep ours only if it is 0.
+    if let Ok(fd) = rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        if fd.as_raw_fd() == 0 {
+            std::mem::forget(fd);
+        }
+    }
 }
 
 impl Drop for Device {
@@ -317,9 +341,20 @@ pub struct Bo {
     lib: &'static Lib,
     ptr: NonNull<ffi::etna_bo>,
     size: u32,
+    /// CPU mapping, created on first `map()`; stored as an address so the cell is Send + Sync.
+    map: OnceLock<usize>,
 }
 
-// SAFETY: libdrm_etnaviv serialises bo refcounting and the handle table with its table lock.
+/// Serialises `etna_bo_map`, which assigns `bo->map` lazily without a lock. Two `Bo` wrappers may
+/// share one `etna_bo` (libdrm dedups dmabuf imports by GEM handle), so a per-wrapper cell alone
+/// would not be enough.
+static MAP_LOCK: Mutex<()> = Mutex::new(());
+
+// SAFETY: every libdrm call a `Bo` makes is thread-safe for a shared `etna_bo`:
+// - etna_bo_del / etna_bo_from_dmabuf / etna_bo_new: refcount and handle table under libdrm's table lock;
+// - etna_bo_map: the only call that mutates the etna_bo without a lock; serialised by `MAP_LOCK`;
+// - etna_bo_size: reads an immutable field;
+// - etna_bo_cpu_prep / etna_bo_cpu_fini: plain ioctls, no libdrm state.
 unsafe impl Send for Bo {}
 unsafe impl Sync for Bo {}
 
@@ -328,7 +363,12 @@ impl Bo {
         let ptr = NonNull::new(ptr).ok_or(EtnaError::Device(what))?;
         // SAFETY: ptr is a live bo.
         let size = unsafe { (lib.etna_bo_size)(ptr.as_ptr()) };
-        Ok(Bo { lib, ptr, size })
+        Ok(Bo {
+            lib,
+            ptr,
+            size,
+            map: OnceLock::new(),
+        })
     }
 
     /// Allocate a write-combined BO of at least `size` bytes.
@@ -347,8 +387,12 @@ impl Bo {
 
     /// CPU mapping of the whole BO, or null if mapping failed.
     pub fn map(&self) -> *mut u8 {
-        // SAFETY: ptr is live; libdrm caches the mapping for the BO's lifetime.
-        unsafe { (self.lib.etna_bo_map)(self.ptr.as_ptr()) as *mut u8 }
+        *self.map.get_or_init(|| {
+            let _guard = MAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: ptr is live; MAP_LOCK serialises the lazy `bo->map` assignment; libdrm keeps the
+            // mapping until the last reference to the etna_bo goes away, which outlives this wrapper.
+            unsafe { (self.lib.etna_bo_map)(self.ptr.as_ptr()) as usize }
+        }) as *mut u8
     }
 
     /// Wait for the GPU and start CPU access ([`PREP_READ`] / [`PREP_WRITE`]).
@@ -376,5 +420,23 @@ impl Drop for Bo {
     fn drop(&mut self) {
         // SAFETY: we own one reference.
         unsafe { (self.lib.etna_bo_del)(self.ptr.as_ptr()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_fence_zero_or_negative_is_failure() {
+        assert_eq!(out_fence_fd(-1), None);
+        assert_eq!(out_fence_fd(0), None);
+        assert_eq!(out_fence_fd(7), Some(7));
+    }
+
+    #[test]
+    fn reserve_fd0_leaves_fd0_open() {
+        reserve_fd0();
+        assert!(rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(0) }).is_ok());
     }
 }
