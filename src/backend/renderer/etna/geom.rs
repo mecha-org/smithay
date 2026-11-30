@@ -1,5 +1,5 @@
-//! Pure geometry for texture draws: damage clipping, src↔dst mapping, the opaque split and the
-//! scaled/unscaled decision. No FFI, no device.
+//! Pure geometry for texture draws: damage clipping, src↔dst mapping, the opaque split, the
+//! filtered/unscaled decision and the de-tile region. No FFI, no device.
 //!
 //! All rectangles here are in target (absolute physical) coordinates; the frame translates
 //! smithay's dst-relative damage and opaque regions before calling in.
@@ -9,7 +9,7 @@ use crate::utils::{Buffer as BufferCoord, Physical, Rectangle, Size};
 use super::cmd::Rect;
 
 /// How one `render_texture_from_to` turns into 2D-core ops.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DrawPlan {
     /// 1:1: `(src rect, dst rect)` pairs, copied or blended.
     Unscaled {
@@ -17,20 +17,27 @@ pub(crate) enum DrawPlan {
         blend: Vec<(Rect, Rect)>,
         alpha: u8,
     },
-    /// Nearest stretch of `src` onto `dst`, writing only inside the clips.
-    Scaled {
-        src: Rect,
+    /// Bilinear filter blit of `src` (`x, y, w, h` in source pixels, fractional) onto `dst`,
+    /// writing only inside the windows (damage ∩ `dst`), copied or blended. For a scaled or
+    /// sub-pixel source.
+    Filtered {
+        src: (f64, f64, f64, f64),
         dst: Rect,
-        copy_clips: Vec<Rect>,
-        blend_clips: Vec<Rect>,
+        copy_windows: Vec<Rect>,
+        blend_windows: Vec<Rect>,
         alpha: u8,
     },
     /// Nothing visible to draw.
     Nothing,
 }
 
-/// Source and destination sizes this close count as 1:1.
+/// Source and destination sizes this close count as 1:1, and a source origin this close to a
+/// whole pixel as integer.
 const UNSCALED_EPS: f64 = 1e-3;
+
+/// Source pixels the de-tile copies beyond the source rect on each side: the 3-tap filter reads
+/// up to one pixel past the sample position, which lies up to half a pixel outside the rect.
+const DETILE_MARGIN: i64 = 2;
 
 fn to_rect(r: Rectangle<i32, Physical>) -> Rect {
     Rect::new(r.loc.x, r.loc.y, r.size.w, r.size.h)
@@ -61,7 +68,13 @@ pub(crate) fn plan_texture_draw(
     tex_has_alpha: bool,
 ) -> DrawPlan {
     let a = alpha_u8(alpha);
-    if a == 0 || !non_empty(&dst) || tex_size.w <= 0 || tex_size.h <= 0 {
+    let src_ok = src.loc.x.is_finite()
+        && src.loc.y.is_finite()
+        && src.size.w.is_finite()
+        && src.size.h.is_finite()
+        && src.size.w > 0.0
+        && src.size.h > 0.0;
+    if a == 0 || !src_ok || !non_empty(&dst) || tex_size.w <= 0 || tex_size.h <= 0 {
         return DrawPlan::Nothing;
     }
     let damage: Vec<Rectangle<i32, Physical>> = damage
@@ -86,8 +99,11 @@ pub(crate) fn plan_texture_draw(
     let copy: Vec<Rect> = copy.into_iter().filter(non_empty).map(to_rect).collect();
     let blend: Vec<Rect> = blend.into_iter().filter(non_empty).map(to_rect).collect();
 
+    let whole = |v: f64| (v - v.round()).abs() < UNSCALED_EPS;
     let unscaled = (src.size.w - dst.size.w as f64).abs() < UNSCALED_EPS
-        && (src.size.h - dst.size.h as f64).abs() < UNSCALED_EPS;
+        && (src.size.h - dst.size.h as f64).abs() < UNSCALED_EPS
+        && whole(src.loc.x)
+        && whole(src.loc.y);
     if unscaled {
         // Integer source origin, kept inside the texture where the size allows.
         let clamp = |v: f64, len: i32, tex: i32| (v.round() as i32).clamp(0, (tex - len).max(0));
@@ -107,18 +123,28 @@ pub(crate) fn plan_texture_draw(
         };
     }
 
-    // Scaled: whole source pixels, nearest, inside the texture.
-    let x0 = (src.loc.x.round() as i32).clamp(0, tex_size.w - 1);
-    let y0 = (src.loc.y.round() as i32).clamp(0, tex_size.h - 1);
-    let x1 = ((src.loc.x + src.size.w).round() as i32).clamp(x0 + 1, tex_size.w);
-    let y1 = ((src.loc.y + src.size.h).round() as i32).clamp(y0 + 1, tex_size.h);
-    DrawPlan::Scaled {
-        src: Rect::new(x0, y0, x1 - x0, y1 - y0),
+    DrawPlan::Filtered {
+        src: (src.loc.x, src.loc.y, src.size.w, src.size.h),
         dst: to_rect(dst),
-        copy_clips: copy,
-        blend_clips: blend,
+        copy_windows: copy,
+        blend_windows: blend,
         alpha: a,
     }
+}
+
+/// The part of a `tex_size` texture a filter blit of `src` (`x, y, w, h`) reads: `src` grown to
+/// whole pixels plus [`DETILE_MARGIN`] on each side, clamped to the texture and never empty.
+/// Where it is clamped the filter's own clamp to this region is the texture-edge clamp.
+pub(crate) fn detile_region(src: (f64, f64, f64, f64), tex_size: Size<i32, BufferCoord>) -> Rect {
+    let (tw, th) = (tex_size.w.max(1) as i64, tex_size.h.max(1) as i64);
+    let axis = |lo: f64, len: f64, tex: i64| {
+        let a = (lo.floor() as i64 - DETILE_MARGIN).clamp(0, tex - 1);
+        let b = ((lo + len).ceil() as i64 + DETILE_MARGIN).clamp(a + 1, tex);
+        (a as i32, (b - a) as i32)
+    };
+    let (x, w) = axis(src.0, src.2, tw);
+    let (y, h) = axis(src.1, src.3, th);
+    Rect::new(x, y, w, h)
 }
 
 #[cfg(test)]
@@ -258,10 +284,54 @@ mod tests {
         }
     }
 
+    fn filtered(p: DrawPlan) -> ((f64, f64, f64, f64), Rect, Vec<Rect>, Vec<Rect>, u8) {
+        match p {
+            DrawPlan::Filtered {
+                src,
+                dst,
+                copy_windows,
+                blend_windows,
+                alpha,
+            } => (src, dst, copy_windows, blend_windows, alpha),
+            p => panic!("expected Filtered, got {p:?}"),
+        }
+    }
+
     #[test]
-    fn fractional_src_origin_at_1to1_rounds() {
+    fn fractional_origin_at_1to1_is_filtered() {
         let p = plan_texture_draw(
-            srcf(2.4, 3.6, 10.0, 10.0),
+            srcf(2.5, 3.0, 10.0, 10.0),
+            tex(64, 64),
+            r(0, 0, 10, 10),
+            &[r(0, 0, 10, 10)],
+            &[],
+            1.0,
+            false,
+        );
+        let (src, dst, copy, blend, alpha) = filtered(p);
+        assert_eq!(src, (2.5, 3.0, 10.0, 10.0));
+        assert_eq!(dst, Rect::new(0, 0, 10, 10));
+        assert_eq!(copy, vec![Rect::new(0, 0, 10, 10)]);
+        assert!(blend.is_empty());
+        assert_eq!(alpha, 255);
+        // Fractional y alone also filters.
+        let p = plan_texture_draw(
+            srcf(2.0, 3.25, 10.0, 10.0),
+            tex(64, 64),
+            r(0, 0, 10, 10),
+            &[r(0, 0, 10, 10)],
+            &[],
+            1.0,
+            false,
+        );
+        filtered(p);
+    }
+
+    #[test]
+    fn integer_1to1_stays_unscaled() {
+        // Within 1e-3 of whole pixels and of 1:1 counts as integer 1:1.
+        let p = plan_texture_draw(
+            srcf(2.0004, 3.9996, 10.0004, 9.9996),
             tex(64, 64),
             r(0, 0, 10, 10),
             &[r(0, 0, 10, 10)],
@@ -274,32 +344,106 @@ mod tests {
     }
 
     #[test]
-    fn size_mismatch_is_scaled() {
-        let damage = [r(0, 0, 5, 5), r(8, 8, 10, 10), r(100, 100, 4, 4)];
+    fn size_mismatch_is_filtered() {
         let p = plan_texture_draw(
             srcf(0.0, 0.0, 20.0, 20.0),
             tex(20, 20),
+            r(0, 0, 10, 20),
+            &[r(0, 0, 10, 20)],
+            &[],
+            1.0,
+            false,
+        );
+        filtered(p);
+        // Just past the 1e-3 tolerance on one axis.
+        let p = plan_texture_draw(
+            srcf(0.0, 0.0, 10.0, 10.002),
+            tex(20, 20),
+            r(0, 0, 10, 10),
+            &[r(0, 0, 10, 10)],
+            &[],
+            1.0,
+            false,
+        );
+        filtered(p);
+    }
+
+    #[test]
+    fn filtered_windows_are_damage_in_dst() {
+        let damage = [r(0, 0, 5, 5), r(8, 8, 10, 10), r(100, 100, 4, 4), r(3, 3, 0, 9)];
+        let p = plan_texture_draw(
+            srcf(0.5, 0.25, 20.0, 20.0),
+            tex(21, 21),
             r(0, 0, 10, 10),
             &damage,
             &[],
             1.0,
             false,
         );
-        match p {
-            DrawPlan::Scaled {
-                src,
-                dst,
-                copy_clips,
-                blend_clips,
-                alpha,
-            } => {
-                assert_eq!(src, Rect::new(0, 0, 20, 20));
-                assert_eq!(dst, Rect::new(0, 0, 10, 10));
-                assert_eq!(copy_clips, vec![Rect::new(0, 0, 5, 5), Rect::new(8, 8, 2, 2)]);
-                assert!(blend_clips.is_empty());
-                assert_eq!(alpha, 255);
+        let (src, dst, copy, blend, alpha) = filtered(p);
+        assert_eq!(src, (0.5, 0.25, 20.0, 20.0));
+        assert_eq!(dst, Rect::new(0, 0, 10, 10));
+        assert_eq!(copy, vec![Rect::new(0, 0, 5, 5), Rect::new(8, 8, 2, 2)]);
+        assert!(blend.is_empty());
+        assert_eq!(alpha, 255);
+
+        // ARGB with an opaque left half: split into copy and blend windows, as for 1:1.
+        let dst = r(10, 20, 40, 30);
+        let p = plan_texture_draw(
+            srcf(0.0, 0.0, 80.0, 60.0),
+            tex(80, 60),
+            dst,
+            &[r(0, 0, 100, 100)],
+            &[r(10, 20, 20, 30)],
+            1.0,
+            true,
+        );
+        let (_, d, copy, blend, _) = filtered(p);
+        assert_eq!(d, Rect::new(10, 20, 40, 30));
+        assert_eq!(area(&copy) + area(&blend), 40 * 30);
+        for y in 15..55 {
+            for x in 5..55 {
+                let inside = (10..50).contains(&x) && (20..50).contains(&y);
+                let (c, b) = (covers(&copy, x, y), covers(&blend, x, y));
+                assert_eq!(c + b, inside as usize, "({x},{y}) covered {c}+{b}");
+                if inside {
+                    assert_eq!(c == 1, x < 30, "({x},{y}) copy={c}");
+                }
             }
-            p => panic!("expected Scaled, got {p:?}"),
         }
+
+        // A fade blends everything.
+        let p = plan_texture_draw(
+            srcf(0.0, 0.0, 80.0, 60.0),
+            tex(80, 60),
+            dst,
+            &[r(0, 0, 100, 100)],
+            &[r(10, 20, 40, 30)],
+            0.6,
+            false,
+        );
+        let (_, _, copy, blend, alpha) = filtered(p);
+        assert!(copy.is_empty());
+        assert_eq!(blend, vec![Rect::new(10, 20, 40, 30)]);
+        assert_eq!(alpha, 153);
+    }
+
+    #[test]
+    fn detile_region_pads_two_and_clamps() {
+        // Inside the texture: floor - 2 .. ceil + 2.
+        assert_eq!(
+            detile_region((10.5, 20.25, 30.0, 40.5), tex(200, 200)),
+            Rect::new(8, 18, 35, 45)
+        );
+        // At the texture edges the region is clamped.
+        assert_eq!(
+            detile_region((0.0, 1.0, 64.0, 63.0), tex(64, 64)),
+            Rect::new(0, 0, 64, 64)
+        );
+        // A source rect hanging off the texture still yields a non-empty region inside it.
+        assert_eq!(
+            detile_region((-50.0, 70.0, 10.0, 10.0), tex(64, 64)),
+            Rect::new(0, 63, 1, 1)
+        );
     }
 }

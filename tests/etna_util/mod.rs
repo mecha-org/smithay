@@ -271,13 +271,41 @@ pub fn gles_pattern(
     h: i32,
     rects: &[(i32, i32, i32, i32, u32)],
 ) -> Result<smithay::backend::allocator::dmabuf::Dmabuf, String> {
+    use smithay::backend::allocator::{
+        Allocator, Buffer, Fourcc,
+        dmabuf::AsDmabuf,
+        gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+    };
+    let e = |e: &dyn std::fmt::Display| e.to_string();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/dri/renderD128")
+        .map_err(|x| e(&x))?;
+    let fd = smithay::utils::DeviceFd::from(std::os::fd::OwnedFd::from(file));
+    let gbm = GbmDevice::new(fd).map_err(|x| e(&x))?;
+    let mut alloc = GbmAllocator::new(gbm, GbmBufferFlags::RENDERING);
+    let bo = alloc
+        .create_buffer(w as u32, h as u32, Fourcc::Argb8888, &[modifier])
+        .map_err(|x| e(&x))?;
+    if bo.format().modifier != modifier {
+        return Err(format!("GBM gave {:?}, not {modifier:?}", bo.format().modifier));
+    }
+    let mut dmabuf = bo.export().map_err(|x| e(&x))?;
+    gles_fill(&mut dmabuf, rects)?;
+    Ok(dmabuf)
+}
+
+/// Render into `dmabuf` with smithay's GlesRenderer on renderD128: each `(x, y, w, h, argb)` is
+/// a GL clear. Waits for the GPU. The same buffer can be redrawn, as a client would.
+#[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
+pub fn gles_fill(
+    dmabuf: &mut smithay::backend::allocator::dmabuf::Dmabuf,
+    rects: &[(i32, i32, i32, i32, u32)],
+) -> Result<(), String> {
     use smithay::{
         backend::{
-            allocator::{
-                Allocator, Buffer, Fourcc,
-                dmabuf::AsDmabuf,
-                gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
-            },
+            allocator::{Buffer, gbm::GbmDevice},
             egl::{EGLContext, EGLDisplay},
             renderer::{Bind, Color32F, Frame, Renderer, gles::GlesRenderer},
         },
@@ -296,32 +324,23 @@ pub fn gles_pattern(
     let ctx = EGLContext::new(&display).map_err(|x| e(&x))?;
     // SAFETY: a fresh context, current on this thread only.
     let mut gles = unsafe { GlesRenderer::new(ctx) }.map_err(|x| e(&x))?;
-    let mut alloc = GbmAllocator::new(gbm, GbmBufferFlags::RENDERING);
-    let bo = alloc
-        .create_buffer(w as u32, h as u32, Fourcc::Argb8888, &[modifier])
+    let size = dmabuf.size();
+    let mut fb = gles.bind(dmabuf).map_err(|x| e(&x))?;
+    let mut frame = gles
+        .render(&mut fb, (size.w, size.h).into(), Transform::Normal)
         .map_err(|x| e(&x))?;
-    if bo.format().modifier != modifier {
-        return Err(format!("GBM gave {:?}, not {modifier:?}", bo.format().modifier));
-    }
-    let mut dmabuf = bo.export().map_err(|x| e(&x))?;
-    {
-        let mut fb = gles.bind(&mut dmabuf).map_err(|x| e(&x))?;
-        let mut frame = gles
-            .render(&mut fb, (w, h).into(), Transform::Normal)
+    for &(x, y, rw, rh, c) in rects {
+        let ch = |s: u32| ((c >> s) & 255) as f32 / 255.0;
+        frame
+            .clear(
+                Color32F::new(ch(16), ch(8), ch(0), ch(24)),
+                &[Rectangle::new((x, y).into(), (rw, rh).into())],
+            )
             .map_err(|x| e(&x))?;
-        for &(x, y, rw, rh, c) in rects {
-            let ch = |s: u32| ((c >> s) & 255) as f32 / 255.0;
-            frame
-                .clear(
-                    Color32F::new(ch(16), ch(8), ch(0), ch(24)),
-                    &[Rectangle::new((x, y).into(), (rw, rh).into())],
-                )
-                .map_err(|x| e(&x))?;
-        }
-        let sync = frame.finish().map_err(|x| e(&x))?;
-        sync.wait().map_err(|x| e(&x))?;
     }
-    Ok(dmabuf)
+    let sync = frame.finish().map_err(|x| e(&x))?;
+    sync.wait().map_err(|x| e(&x))?;
+    Ok(())
 }
 
 /// The `(x, y, w, h, argb)` clears of [`blocks`]`(w, h, nx, ny)`.
@@ -407,4 +426,13 @@ pub fn ref_scale_bilinear_hw(src: &Img, src_rect: (f64, f64, f64, f64), dst_w: i
 pub fn ref_over_premul_alpha(dst: &mut Img, src: &Img, at: (i32, i32), global_alpha: u8) {
     let whole = (0, 0, src.w as i32, src.h as i32);
     dst.blend_from(src, false, whole, at, global_alpha, true);
+}
+
+/// `img` with every alpha byte forced to 0xff: how an XRGB source reads.
+pub fn opaque(img: &Img) -> Img {
+    Img {
+        w: img.w,
+        h: img.h,
+        px: img.px.iter().map(|p| p | 0xff00_0000).collect(),
+    }
 }

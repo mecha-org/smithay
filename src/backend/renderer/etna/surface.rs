@@ -133,6 +133,11 @@ pub(crate) fn validate_dmabuf(d: &Dmabuf) -> Result<(PixFormat, Tiling), EtnaErr
     if !stride.is_multiple_of(4) || !offset.is_multiple_of(4) {
         return Err(EtnaError::BadLayout("stride or offset not a multiple of 4"));
     }
+    // A tiled plane starts on a whole tile: 4×4 × 4 B for TILED, 64×64 × 4 B for SUPER_TILED.
+    let (tw, th) = tile_size(tiling);
+    if !offset.is_multiple_of(tw * th * BPP) {
+        return Err(EtnaError::BadLayout("tiled offset not on a whole tile"));
+    }
     check_stride(tiling, stride)?;
     let size = d.size();
     let (width, _) = check_size(size.w, size.h)?;
@@ -260,10 +265,6 @@ impl Surface {
     /// Whether the alpha channel is meaningful (ARGB) rather than undefined (XRGB).
     pub(crate) fn has_alpha(&self) -> bool {
         self.desc_tmpl.has_alpha
-    }
-
-    pub(crate) fn pix_format(&self) -> PixFormat {
-        PixFormat::from_fourcc(self.fourcc).expect("surfaces only hold PixFormats")
     }
 
     pub(crate) fn width(&self) -> u32 {
@@ -603,6 +604,34 @@ mod tests {
         // Every surface (import, bind, memory upload) goes through check_fits.
         assert!(check_fits(Tiling::Linear, 64, 4, 0, 0x40000, u32::MAX).is_err());
         assert!(check_fits(Tiling::Linear, 64, 4, 0, 0x3fffc, u32::MAX).is_ok());
+    }
+
+    fn with_offset(modifier: Modifier, offset: u32) -> Dmabuf {
+        let fd = Arc::new(rustix::fs::memfd_create("etna-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap());
+        let mut b = Dmabuf::builder((128, 128), Fourcc::Argb8888, modifier, DmabufFlags::empty());
+        assert!(b.add_plane(fd, offset, 512));
+        b.build().unwrap()
+    }
+
+    #[test]
+    fn import_rejects_misaligned_tiled_offset() {
+        // VIVANTE_TILED: one 4x4 tile x 4 B = 64 bytes.
+        let tiled = Modifier::Vivante_tiled;
+        assert!(matches!(
+            validate_dmabuf(&with_offset(tiled, 32)),
+            Err(EtnaError::BadLayout(_))
+        ));
+        assert!(validate_dmabuf(&with_offset(tiled, 0)).is_ok());
+        assert!(validate_dmabuf(&with_offset(tiled, 64)).is_ok());
+        // VIVANTE_SUPER_TILED: one 64x64 super-tile x 4 B = 16384 bytes.
+        assert!(matches!(
+            validate_dmabuf(&with_offset(SUPER, 4096)),
+            Err(EtnaError::BadLayout(_))
+        ));
+        assert!(validate_dmabuf(&with_offset(SUPER, 0)).is_ok());
+        assert!(validate_dmabuf(&with_offset(SUPER, 16384)).is_ok());
+        // LINEAR only needs 4-byte alignment.
+        assert!(validate_dmabuf(&with_offset(Modifier::Linear, 32)).is_ok());
     }
 
     #[test]

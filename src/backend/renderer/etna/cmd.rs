@@ -303,8 +303,6 @@ impl CmdBuf {
     /// super-tiled source (that MMU-faults the core): such a call is a bug and emits nothing.
     /// Each op ends with cs2d's full stall barrier ([`Self::finish_vr_op`]).
     /// After `cs_filter_blit_windows`' one-pass branch in cs2d.
-    // Not drawn by the Frame yet: it replaces `stretch` for textures in the next step.
-    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn filter(
         &mut self,
@@ -379,6 +377,13 @@ impl CmdBuf {
             }
             self.finish_vr_op();
         }
+    }
+
+    /// cs2d's full `cs_barrier` as an op of its own: everything before it has written memory
+    /// before anything after it runs. Between a de-tile blit and the filter op reading its target,
+    /// as phase 0's probes ran them.
+    pub(crate) fn barrier(&mut self) {
+        self.finish_vr_op();
     }
 
     /// Word ranges of at most `max_words` each, cut only at op boundaries, covering every word

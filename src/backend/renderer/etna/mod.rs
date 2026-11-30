@@ -8,8 +8,8 @@ use std::{
     marker::PhantomData,
     os::fd::OwnedFd,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -45,6 +45,7 @@ mod ffi;
 mod filter;
 mod geom;
 mod regs;
+mod scratch;
 mod surface;
 
 pub use device::find_2d_device;
@@ -52,7 +53,8 @@ pub use fence::SyncFileFence;
 
 use cmd::{Blend, CmdBuf, Rect, Tiling};
 use device::{Bo, Device, STREAM_WORDS};
-use geom::{DrawPlan, plan_texture_draw};
+use geom::{DrawPlan, detile_region, plan_texture_draw};
+use scratch::ScratchPool;
 use surface::{MEM_STRIDE_ALIGN, PixFormat, Surface, check_size, validate_dmabuf};
 
 /// Error returned by the etnaviv 2D renderer
@@ -108,16 +110,6 @@ impl From<EtnaError> for SwapBuffersError {
 #[derive(Debug, Clone)]
 pub struct EtnaTexture {
     surface: Arc<Surface>,
-    /// LINEAR copy of a tiled surface, for the stretch (which must not read tiled memory).
-    /// Shared by all clones of the texture.
-    shadow: Arc<Mutex<Option<Shadow>>>,
-}
-
-/// A de-tiled copy of a texture and the frame that last refreshed it.
-#[derive(Debug)]
-struct Shadow {
-    surface: Arc<Surface>,
-    frame: u64,
 }
 
 impl EtnaTexture {
@@ -126,10 +118,7 @@ impl EtnaTexture {
     }
 
     fn from_arc(surface: Arc<Surface>) -> Self {
-        EtnaTexture {
-            surface,
-            shadow: Arc::new(Mutex::new(None)),
-        }
+        EtnaTexture { surface }
     }
 }
 
@@ -164,9 +153,6 @@ impl Texture for EtnaTarget<'_> {
     }
 }
 
-/// Frame ids, unique per process: a texture's shadow records the frame that refreshed it.
-static NEXT_FRAME: AtomicU64 = AtomicU64::new(1);
-
 /// Colour `c` (premultiplied) as an `A8R8G8B8` word.
 fn color_argb(c: Color32F) -> u32 {
     let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -198,7 +184,6 @@ pub struct EtnaFrame<'frame, 'buffer> {
     renderer: &'frame mut EtnaRenderer,
     target: Arc<Surface>,
     cmd: CmdBuf,
-    frame_id: u64,
     context_id: ContextId<EtnaTexture>,
     output_size: Size<i32, Physical>,
     transform: Transform,
@@ -211,45 +196,55 @@ impl EtnaFrame<'_, '_> {
         Rectangle::from_size((self.target.width() as i32, self.target.height() as i32).into())
     }
 
-    /// The surface a stretch may read for `tex`: the texture itself if LINEAR, otherwise its
-    /// shadow, de-tiled by a bitblt the first time it is needed in this frame.
-    fn stretch_source(&mut self, tex: &EtnaTexture) -> Result<Arc<Surface>, EtnaError> {
-        let surface = &tex.surface;
+    /// The LINEAR surface a filter blit of `src` from `surface` reads, `src` in its coordinates
+    /// and the clamp bounds: the texture itself if LINEAR; otherwise the part of it the filter
+    /// reads (see [`detile_region`]), copied into a scratch surface this frame. The copy runs
+    /// every frame, so a client redrawing into the same buffer is picked up.
+    fn filter_source(
+        &mut self,
+        surface: &Arc<Surface>,
+        src: (f64, f64, f64, f64),
+    ) -> Result<(Arc<Surface>, (f64, f64, f64, f64), Rect), EtnaError> {
+        let (tw, th) = (surface.width() as i32, surface.height() as i32);
         if surface.tiling() == Tiling::Linear {
-            return Ok(surface.clone());
+            return Ok((surface.clone(), src, Rect::new(0, 0, tw, th)));
         }
-        let mut shadow = tex.shadow.lock().unwrap_or_else(|e| e.into_inner());
-        if shadow.is_none() {
-            let s = self
-                .renderer
-                .new_mem_surface(surface.pix_format(), surface.width(), surface.height())?;
-            *shadow = Some(Shadow {
-                surface: Arc::new(s),
-                frame: 0,
-            });
-        }
-        let shadow = shadow.as_mut().expect("just set");
-        if shadow.frame != self.frame_id {
-            let dst = shadow.surface.desc(&mut self.cmd);
-            let src = surface.desc(&mut self.cmd);
-            let all = Rect::new(0, 0, surface.width() as i32, surface.height() as i32);
-            self.cmd.blit(&dst, &src, Blend::Copy, &[(all, all)]);
-            shadow.frame = self.frame_id;
-        }
-        Ok(shadow.surface.clone())
+        let region = detile_region(src, (tw, th).into());
+        let renderer = &mut *self.renderer;
+        let scratch = renderer
+            .scratch
+            .acquire(&renderer.device, region.w as u32, region.h as u32)?;
+        let local = Rect::new(0, 0, region.w, region.h);
+        let dst = scratch.desc(&mut self.cmd);
+        let from = surface.desc(&mut self.cmd);
+        self.cmd.blit(&dst, &from, Blend::Copy, &[(region, local)]);
+        // The VR reads what the blit wrote: stall as cs2d does between them.
+        self.cmd.barrier();
+        let src = (src.0 - region.x as f64, src.1 - region.y as f64, src.2, src.3);
+        Ok((scratch, src, local))
     }
 
     /// Submit everything recorded, split at op boundaries into streams that fit; the last
     /// fence covers all of them (one pipe, in order).
+    /// Scratch surfaces this frame used are tagged with the result's fence.
     fn submit(&mut self) -> Result<SyncPoint, EtnaError> {
         self.finished = true;
         let cmd = std::mem::take(&mut self.cmd);
+        let sync = Self::submit_cmd(&mut self.renderer.device, cmd);
+        match &sync {
+            Ok(fence) => self.renderer.scratch.end_frame(fence),
+            Err(_) => self.renderer.scratch.abandon_frame(),
+        }
+        sync
+    }
+
+    fn submit_cmd(device: &mut Device, cmd: CmdBuf) -> Result<SyncPoint, EtnaError> {
         if cmd.is_empty() {
             return Ok(SyncPoint::signaled());
         }
         let mut last = None;
         for range in cmd.split_ops(STREAM_WORDS as usize - 64) {
-            last = Some(self.renderer.device.submit(&cmd.slice(range))?);
+            last = Some(device.submit(&cmd.slice(range))?);
         }
         Ok(last.map(SyncPoint::from).unwrap_or_default())
     }
@@ -342,28 +337,29 @@ impl Frame for EtnaFrame<'_, '_> {
                         .blit(&target, &src, Blend::Over { global_alpha: alpha }, &blend);
                 }
             }
-            DrawPlan::Scaled {
-                src: src_rect,
+            DrawPlan::Filtered {
+                src,
                 dst: dst_rect,
-                copy_clips,
-                blend_clips,
+                copy_windows,
+                blend_windows,
                 alpha,
             } => {
-                let source = self.stretch_source(texture)?;
+                let (source, src, bounds) = self.filter_source(&surface, src)?;
                 let target = self.target.desc(&mut self.cmd);
-                let src = source.desc(&mut self.cmd);
-                if !copy_clips.is_empty() {
+                let from = source.desc(&mut self.cmd);
+                if !copy_windows.is_empty() {
                     self.cmd
-                        .stretch(&target, &src, Blend::Copy, src_rect, dst_rect, &copy_clips);
+                        .filter(&target, &from, Blend::Copy, src, dst_rect, bounds, &copy_windows);
                 }
-                if !blend_clips.is_empty() {
-                    self.cmd.stretch(
+                if !blend_windows.is_empty() {
+                    self.cmd.filter(
                         &target,
-                        &src,
+                        &from,
                         Blend::Over { global_alpha: alpha },
-                        src_rect,
+                        src,
                         dst_rect,
-                        &blend_clips,
+                        bounds,
+                        &blend_windows,
                     );
                 }
             }
@@ -410,6 +406,8 @@ pub struct EtnaRenderer {
     target_cache: HashMap<WeakDmabuf, Arc<Surface>>,
     /// 1×1 ARGB surfaces of translucent solid colours, most recently used first.
     solid_cache: VecDeque<(u32, Arc<Surface>)>,
+    /// De-tile targets for filter blits from tiled textures.
+    scratch: ScratchPool,
     upscale_filter: TextureFilter,
     downscale_filter: TextureFilter,
     debug_flags: DebugFlags,
@@ -431,6 +429,7 @@ impl EtnaRenderer {
             dmabuf_cache: HashMap::new(),
             target_cache: HashMap::new(),
             solid_cache: VecDeque::new(),
+            scratch: ScratchPool::default(),
             upscale_filter: TextureFilter::Linear,
             downscale_filter: TextureFilter::Linear,
             debug_flags: DebugFlags::empty(),
@@ -554,7 +553,6 @@ impl Renderer for EtnaRenderer {
             context_id: self.context_id.clone(),
             target: framebuffer.surface.clone(),
             cmd: CmdBuf::default(),
-            frame_id: NEXT_FRAME.fetch_add(1, Ordering::Relaxed),
             output_size,
             transform: dst_transform,
             finished: false,
@@ -569,6 +567,7 @@ impl Renderer for EtnaRenderer {
 
     fn cleanup_texture_cache(&mut self) -> Result<(), EtnaError> {
         self.cleanup();
+        self.scratch.trim();
         Ok(())
     }
 
@@ -905,6 +904,11 @@ pub mod test_support {
     /// The pixels of a linear texture, row by row, after waiting for the GPU.
     pub fn read_texture(tex: &super::EtnaTexture) -> Result<Vec<u32>, super::EtnaError> {
         tex.surface.read_linear()
+    }
+
+    /// Number of scratch surfaces the renderer's de-tile pool holds.
+    pub fn scratch_len(r: &super::EtnaRenderer) -> usize {
+        r.scratch.len()
     }
 
     /// Number of live entries in the renderer's dmabuf import cache.
