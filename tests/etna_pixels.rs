@@ -297,17 +297,20 @@ mod frame {
         })
     }
 
+    /// Every output transform is accepted; the frame reports the logical size (as GLES does)
+    /// and the transform.
     #[test]
-    fn output_transform_is_rejected() {
+    fn output_transform_reports_logical_size() {
         let Some(mut r) = etna_util::renderer() else {
             return skip();
         };
         let mut t = target(&Img::filled(64, 32, 0));
         let mut fb = r.bind(&mut t).unwrap();
-        assert!(matches!(
-            r.render(&mut fb, (32, 64).into(), Transform::_90),
-            Err(EtnaError::Unsupported(_))
-        ));
+        for tr in crate::ALL_TRANSFORMS {
+            let frame = r.render(&mut fb, (64, 32).into(), tr).unwrap();
+            assert_eq!(frame.output_size(), tr.transform_size((64, 32).into()), "{tr:?}");
+            assert_eq!(frame.transformation(), tr);
+        }
     }
 
     #[test]
@@ -2169,4 +2172,481 @@ fn ref_hw_fade_blend_is_premultiplied_over() {
     let want = ch(128.0, 255.0) << 24 | ch(64.0, 32.0) << 16 | ch(0.0, 64.0) << 8 | ch(0.0, 96.0);
     assert_eq!(dst.get(1, 1), want);
     assert_eq!(dst.get(2, 1), want);
+}
+
+// --- transforms in the frame, against GLES ----------------------------------------------------
+
+#[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
+mod transforms {
+    use smithay::{
+        backend::{
+            allocator::{Fourcc, Modifier, dmabuf::Dmabuf},
+            renderer::{
+                Bind, Frame, ImportDma, Renderer,
+                etna::{EtnaRenderer, EtnaTexture, test_support},
+                gles::GlesRenderer,
+            },
+        },
+        utils::{Physical, Rectangle, Size, Transform},
+    };
+
+    use super::{ALL_TRANSFORMS, etna_util, skip};
+    use etna_util::{Img, SceneOp, assert_close, diff_stats, render_scene};
+
+    /// The output mode (framebuffer size) of the GLES comparisons: non-square.
+    const MODE: (i32, i32) = (64, 40);
+    const BG: u32 = 0xff20_3040;
+    /// A 1:1 scene against GLES: within 1 everywhere except the framebuffer rect `fade` of a
+    /// fade blend (global alpha < 1), where it is 2. Fades differ by 2 already untransformed
+    /// (Normal/Normal, measured on the Comet: the GC520L's blend rounding, phase 0 Q5's ±2).
+    #[track_caller]
+    fn assert_gles_1to1(got: &Img, want: &Img, fade: (i32, i32, i32, i32), what: &str) {
+        etna_util::assert_close_where(got, want, 1, what, |x, y| !inside(x, y, fade));
+        etna_util::assert_close_where(got, want, 2, &format!("{what} (fade)"), |x, y| inside(x, y, fade));
+    }
+
+    /// Premultiplied, a distinct colour per pixel and four alpha levels.
+    fn premul_unique(w: usize, h: usize) -> Img {
+        let u = etna_util::unique(w, h);
+        Img::new(w, h, |x, y| {
+            let a = [255u32, 200, 128, 64][(x + 2 * y) % 4];
+            let p = u.get(x, y);
+            let c = |s: u32| ((p >> s) & 255) * a / 255;
+            a << 24 | c(16) << 16 | c(8) << 8 | c(0)
+        })
+    }
+
+    /// Opaque and smooth (bilinear differences stay small), different along x and y.
+    fn smooth(w: usize, h: usize) -> Img {
+        Img::new(w, h, |x, y| {
+            0xff00_0000
+                | ((x * 255 / (w - 1)) as u32) << 16
+                | ((y * 255 / (h - 1)) as u32) << 8
+                | ((x * y * 255) / ((w - 1) * (h - 1))) as u32
+        })
+    }
+
+    /// XRGB with garbage in the alpha byte.
+    fn xrgb(w: usize, h: usize) -> Img {
+        let u = etna_util::unique(w, h);
+        Img::new(w, h, |x, y| {
+            ((x * 37 + y * 11) as u32 % 256) << 24 | (u.get(x, y) & 0xff_ffff)
+        })
+    }
+
+    fn logical(output: Transform, mode: (i32, i32)) -> (i32, i32) {
+        let s = output.transform_size(Size::<i32, Physical>::from(mode));
+        (s.w, s.h)
+    }
+
+    fn clear_all(output: Transform, mode: (i32, i32)) -> SceneOp {
+        let (w, h) = logical(output, mode);
+        SceneOp::Clear {
+            argb: BG,
+            rects: vec![(0, 0, w, h)],
+        }
+    }
+
+    /// `ops` on a fresh LINEAR ARGB `mode` target of `r`, read back.
+    fn scene<R>(r: &mut R, mode: (i32, i32), output: Transform, ops: &[SceneOp]) -> Img
+    where
+        R: Renderer + smithay::backend::renderer::ImportMem + Bind<Dmabuf>,
+    {
+        let mut t = etna_util::gbm_dmabuf(Fourcc::Argb8888, mode.0 as u32, mode.1 as u32).unwrap();
+        etna_util::write_dmabuf(&t, &Img::filled(mode.0 as usize, mode.1 as usize, 0x0012_3456));
+        render_scene(r, &mut t, mode.into(), output, ops).unwrap_or_else(|e| panic!("render_scene: {e:?}"));
+        etna_util::read_dmabuf(&t)
+    }
+
+    fn gles() -> GlesRenderer {
+        etna_util::gles_renderer().expect("GlesRenderer on renderD128")
+    }
+
+    /// The framebuffer rect of logical rect `r` under output transform `output`.
+    fn fb_rect(output: Transform, mode: (i32, i32), r: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        etna_util::transform_rect(output, r, logical(output, mode))
+    }
+
+    fn inside(x: usize, y: usize, r: (i32, i32, i32, i32)) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
+    }
+
+    #[allow(clippy::disallowed_macros)] // measured diffs go to the report
+    fn log(what: &str, mean: f64, max: u32) {
+        eprintln!("GLESDIFF {what}: mean {mean:.3} max {max}");
+    }
+
+    /// Logical dst size of a buffer-orientation `size` shown with buffer transform `bt`.
+    fn shown(bt: Transform, size: (i32, i32)) -> (i32, i32) {
+        let s = bt.transform_size(Size::<i32, Physical>::from(size));
+        (s.w, s.h)
+    }
+
+    /// All 8 output transforms of a mixed scene: within 1 of GLES everywhere.
+    #[test]
+    fn frame_output_transforms_match_gles() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut g = gles();
+        for output in ALL_TRANSFORMS {
+            let ops = [
+                clear_all(output, MODE),
+                SceneOp::Solid {
+                    dst: (2, 3, 20, 11),
+                    damage: vec![(0, 0, 20, 11)],
+                    argb: 0xff10_c080,
+                },
+                SceneOp::Solid {
+                    dst: (10, 8, 17, 25),
+                    damage: vec![(0, 0, 17, 25)],
+                    argb: 0x8040_2010,
+                },
+                SceneOp::Texture {
+                    img: premul_unique(19, 13),
+                    fourcc: Fourcc::Argb8888,
+                    src: (0.0, 0.0, 19.0, 13.0),
+                    dst: (5, 20, 19, 13),
+                    damage: vec![(0, 0, 8, 13), (10, 2, 9, 6)],
+                    opaque: vec![],
+                    transform: Transform::Normal,
+                    alpha: 1.0,
+                },
+                SceneOp::Texture {
+                    img: xrgb(15, 9),
+                    fourcc: Fourcc::Xrgb8888,
+                    src: (0.0, 0.0, 15.0, 9.0),
+                    dst: (22, 26, 15, 9),
+                    damage: vec![(0, 0, 15, 9)],
+                    opaque: vec![],
+                    transform: Transform::Normal,
+                    alpha: 0.6,
+                },
+            ];
+            let got = scene(&mut r, MODE, output, &ops);
+            let want = scene(&mut g, MODE, output, &ops);
+            let (mean, max) = diff_stats(&got, &want, |_, _| true);
+            log(&format!("output {output:?}"), mean, max);
+            let fade = fb_rect(output, MODE, (22, 26, 15, 9));
+            assert_gles_1to1(&got, &want, fade, &format!("output {output:?}"));
+        }
+    }
+
+    /// All 8 buffer transforms × output {Normal, _90}, 1:1 with partial damage and an opaque
+    /// region: within 1 of GLES.
+    #[test]
+    fn frame_buffer_transforms_match_gles() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut g = gles();
+        for output in [Transform::Normal, Transform::_90] {
+            for bt in ALL_TRANSFORMS {
+                let (dw, dh) = shown(bt, (19, 13));
+                let ops = [
+                    clear_all(output, MODE),
+                    SceneOp::Texture {
+                        img: premul_unique(19, 13),
+                        fourcc: Fourcc::Argb8888,
+                        src: (0.0, 0.0, 19.0, 13.0),
+                        dst: (6, 5, dw, dh),
+                        damage: vec![(0, 0, dw, 5), (3, 6, dw - 5, dh - 6)],
+                        opaque: vec![(2, 2, 6, 4)],
+                        transform: bt,
+                        alpha: 1.0,
+                    },
+                    SceneOp::Texture {
+                        img: xrgb(11, 7),
+                        fourcc: Fourcc::Xrgb8888,
+                        src: (2.0, 1.0, 9.0, 6.0),
+                        dst: (16, 26, shown(bt, (9, 6)).0, shown(bt, (9, 6)).1),
+                        damage: vec![(0, 0, 9, 9)],
+                        opaque: vec![],
+                        transform: bt,
+                        alpha: 0.6,
+                    },
+                ];
+                let got = scene(&mut r, MODE, output, &ops);
+                let want = scene(&mut g, MODE, output, &ops);
+                let what = format!("buffer {bt:?} output {output:?}");
+                let (mean, max) = diff_stats(&got, &want, |_, _| true);
+                log(&what, mean, max);
+                let (fw, fh) = shown(bt, (9, 6));
+                assert_gles_1to1(&got, &want, fb_rect(output, MODE, (16, 26, fw, fh)), &what);
+            }
+        }
+    }
+
+    /// Scale 0.73 and 2.18 with a sub-pixel source, src and buffer-orientation dst size.
+    const SCALED: [((f64, f64, f64, f64), (i32, i32)); 2] = [
+        ((0.5, 1.25, 49.5, 33.25), (36, 24)),
+        ((10.25, 6.5, 16.5, 11.25), (36, 25)),
+    ];
+
+    /// All 8 buffer transforms × output {Normal, Flipped270}, scaled: mean ≤ 1.5 (over the
+    /// draw) and max ≤ 16 per channel against GLES.
+    #[test]
+    fn frame_scaled_transforms_match_gles() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut g = gles();
+        for output in [Transform::Normal, Transform::Flipped270] {
+            for bt in ALL_TRANSFORMS {
+                for (k, &(src, size)) in SCALED.iter().enumerate() {
+                    let (dw, dh) = shown(bt, size);
+                    let dst = (3, 4, dw, dh);
+                    let ops = [
+                        clear_all(output, MODE),
+                        SceneOp::Texture {
+                            img: smooth(52, 36),
+                            fourcc: Fourcc::Argb8888,
+                            src,
+                            dst,
+                            damage: vec![(0, 0, dw, dh)],
+                            opaque: vec![],
+                            transform: bt,
+                            alpha: if k == 0 { 1.0 } else { 0.8 },
+                        },
+                    ];
+                    let got = scene(&mut r, MODE, output, &ops);
+                    let want = scene(&mut g, MODE, output, &ops);
+                    let area = fb_rect(output, MODE, dst);
+                    let (mean, max) = diff_stats(&got, &want, |x, y| inside(x, y, area));
+                    let what = format!("scaled {size:?} buffer {bt:?} output {output:?}");
+                    log(&what, mean, max);
+                    assert!(mean <= 1.5 && max <= 16, "{what}: mean {mean:.3} max {max}");
+                }
+            }
+        }
+    }
+
+    /// For all 8 effective transforms (output `e`, buffer Normal, so the draw's effective
+    /// transform is `e`): a scaled draw is bit-exact to the same draw done Normal at the
+    /// pre-image size, then rotated on the CPU.
+    #[test]
+    fn transformed_scaled_equals_rotated_normal() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let img = smooth(52, 36);
+        for e in ALL_TRANSFORMS {
+            for &(src, size) in &SCALED {
+                let tex = |dst: (i32, i32, i32, i32)| SceneOp::Texture {
+                    img: img.clone(),
+                    fourcc: Fourcc::Argb8888,
+                    src,
+                    dst,
+                    damage: vec![(0, 0, dst.2, dst.3)],
+                    opaque: vec![(0, 0, dst.2, dst.3)],
+                    transform: Transform::Normal,
+                    alpha: 1.0,
+                };
+                let normal = scene(
+                    &mut r,
+                    size,
+                    Transform::Normal,
+                    &[clear_all(Transform::Normal, size), tex((0, 0, size.0, size.1))],
+                );
+                let rotated = etna_util::ref_transform(&normal, e);
+                let dst = (2, 3, size.0, size.1);
+                let got = scene(&mut r, MODE, e, &[clear_all(e, MODE), tex(dst)]);
+                let area = fb_rect(e, MODE, dst);
+                let mut want = got.clone();
+                want.blend_from(
+                    &rotated,
+                    false,
+                    (0, 0, area.2, area.3),
+                    (area.0, area.1),
+                    255,
+                    false,
+                );
+                assert_close(&got, &want, 0, &format!("{e:?} {size:?}"));
+                // And nothing outside the draw.
+                assert!(
+                    (0..got.h).all(|y| (0..got.w).all(|x| inside(x, y, area) || got.get(x, y) == BG)),
+                    "{e:?} {size:?}: writes outside the draw"
+                );
+            }
+        }
+    }
+
+    /// `_90` at scale 2.18 with the damage split into 6 windows: bit-exact to one window,
+    /// copied and blended; the one-window draw at the scaled bar against GLES. A smooth
+    /// source, so a window sampling from a shifted origin still shows as a bit difference.
+    #[test]
+    fn transformed_scaled_windows_seamless() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (src, size) = SCALED[1];
+        let (dw, dh) = shown(Transform::_90, size);
+        let six: Vec<_> = [(0, 8), (8, 17), (17, dw)]
+            .into_iter()
+            .flat_map(|(x0, x1)| [(0, 18), (18, dh)].map(|(y0, y1)| (x0, y0, x1 - x0, y1 - y0)))
+            .collect();
+        let mut g = gles();
+        for (alpha, opaque) in [(1.0, vec![(0, 0, dw, dh)]), (0.7, vec![])] {
+            let ops = |damage: Vec<(i32, i32, i32, i32)>| {
+                [
+                    clear_all(Transform::Normal, MODE),
+                    SceneOp::Texture {
+                        img: smooth(52, 36),
+                        fourcc: Fourcc::Argb8888,
+                        src,
+                        dst: (5, 2, dw, dh),
+                        damage,
+                        opaque: opaque.clone(),
+                        transform: Transform::_90,
+                        alpha,
+                    },
+                ]
+            };
+            let one = scene(&mut r, MODE, Transform::Normal, &ops(vec![(0, 0, dw, dh)]));
+            let split = scene(&mut r, MODE, Transform::Normal, &ops(six.clone()));
+            let gl = scene(&mut g, MODE, Transform::Normal, &ops(vec![(0, 0, dw, dh)]));
+            let (mean, max) = diff_stats(&one, &gl, |x, y| inside(x, y, (5, 2, dw, dh)));
+            log(&format!("seamless alpha {alpha}"), mean, max);
+            assert!(
+                mean <= 1.5 && max <= 16,
+                "alpha {alpha} vs GLES: mean {mean:.3} max {max}"
+            );
+            assert_close(&split, &one, 0, &format!("alpha {alpha}: 6 windows vs 1"));
+        }
+    }
+
+    /// `_90`, a 64×64 texture on a 1000×1000 dst at (−900, −900) (15.6×, one pass), 16×16 of it
+    /// damaged on screen: drawn, matching GLES at the scaled bar, and the scratch it used no
+    /// larger than the damage (plus the pool's 64 px alignment).
+    #[test]
+    fn transformed_huge_dst_bounded() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut g = gles();
+        let ops = [
+            clear_all(Transform::Normal, MODE),
+            SceneOp::Texture {
+                img: smooth(64, 64),
+                fourcc: Fourcc::Argb8888,
+                src: (0.0, 0.0, 64.0, 64.0),
+                dst: (-900, -900, 1000, 1000),
+                damage: vec![(908, 908, 16, 16)],
+                opaque: vec![],
+                transform: Transform::_90,
+                alpha: 1.0,
+            },
+        ];
+        let got = scene(&mut r, MODE, Transform::Normal, &ops);
+        let want = scene(&mut g, MODE, Transform::Normal, &ops);
+        let area = (8, 8, 16, 16);
+        assert!(
+            (0..got.h).all(|y| (0..got.w).all(|x| inside(x, y, area) != (got.get(x, y) == BG))),
+            "drawn inside the damage only"
+        );
+        let (mean, max) = diff_stats(&got, &want, |x, y| inside(x, y, area));
+        log("huge dst", mean, max);
+        assert!(mean <= 1.5 && max <= 16, "huge dst: mean {mean:.3} max {max}");
+        let (w, h) = test_support::scratch_max_size(&r);
+        assert!(w <= 64 && h <= 64, "scratch {w}x{h} for a 16x16 damage");
+    }
+
+    /// Draw `tex`'s `src` onto logical `dst` with buffer transform `bt` (output Normal) over
+    /// `BG` on a fresh `mode` target.
+    fn draw_tex(
+        r: &mut EtnaRenderer,
+        tex: &EtnaTexture,
+        mode: (i32, i32),
+        src: (f64, f64, f64, f64),
+        dst: (i32, i32, i32, i32),
+        bt: Transform,
+    ) -> Img {
+        let mut t = etna_util::gbm_dmabuf(Fourcc::Argb8888, mode.0 as u32, mode.1 as u32).unwrap();
+        let sync = {
+            let mut fb = r.bind(&mut t).unwrap();
+            let mut f = r.render(&mut fb, mode.into(), Transform::Normal).unwrap();
+            let rect = |(x, y, w, h): (i32, i32, i32, i32)| {
+                Rectangle::<i32, Physical>::new((x, y).into(), (w, h).into())
+            };
+            f.clear(etna_util::color(BG), &[rect((0, 0, mode.0, mode.1))])
+                .unwrap();
+            f.render_texture_from_to(
+                tex,
+                Rectangle::new((src.0, src.1).into(), (src.2, src.3).into()),
+                rect(dst),
+                &[rect((0, 0, dst.2, dst.3))],
+                &[],
+                bt,
+                1.0,
+            )
+            .unwrap();
+            f.finish().unwrap()
+        };
+        sync.wait().unwrap();
+        etna_util::read_dmabuf(&t)
+    }
+
+    /// SUPER_TILED and TILED sources with `_270`, 1:1 and at 0.73: bit-exact to LINEAR.
+    #[test]
+    fn transformed_tiled_source_matches_linear() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (w, h) = (61, 43);
+        let img = etna_util::blocks(w as usize, h as usize, 7, 5);
+        let linear = etna_util::gbm_dmabuf(Fourcc::Argb8888, w as u32, h as u32).unwrap();
+        etna_util::write_dmabuf(&linear, &img);
+        let lin = r.import_dmabuf(&linear, None).unwrap();
+        let bt = Transform::_270;
+        let cases = [
+            ((3.0, 2.0, 40.0, 30.0), (4, 5, 30, 40)),
+            ((0.5, 1.25, 59.5, 41.25), (50, 6, 30, 43)),
+        ];
+        let mode = (90, 60);
+        for (src, dst) in cases {
+            let want = draw_tex(&mut r, &lin, mode, src, dst, bt);
+            assert!(want.px.iter().any(|&p| p != BG), "{src:?}: nothing drawn");
+            if src.2 as i32 == dst.3 {
+                // 1:1 the LINEAR draw is an exact rotation of opaque pixels: it equals GLES
+                // drawing the same sub-image (so the rotation itself is checked, not only
+                // LINEAR against tiled).
+                let sub = Img::new(src.2 as usize, src.3 as usize, |x, y| {
+                    img.get(x + src.0 as usize, y + src.1 as usize)
+                });
+                let gl = {
+                    let mut g = gles();
+                    scene(
+                        &mut g,
+                        mode,
+                        Transform::Normal,
+                        &[
+                            SceneOp::Clear {
+                                argb: BG,
+                                rects: vec![(0, 0, mode.0, mode.1)],
+                            },
+                            SceneOp::Texture {
+                                img: sub,
+                                fourcc: Fourcc::Argb8888,
+                                src: (0.0, 0.0, src.2, src.3),
+                                dst,
+                                damage: vec![(0, 0, dst.2, dst.3)],
+                                opaque: vec![],
+                                transform: bt,
+                                alpha: 1.0,
+                            },
+                        ],
+                    )
+                };
+                assert_close(&want, &gl, 0, "LINEAR 1:1 _270 vs GLES");
+            }
+            for modifier in [Modifier::Vivante_tiled, Modifier::Vivante_super_tiled] {
+                let buf = etna_util::gles_pattern(modifier, w, h, &etna_util::block_rects(w, h, 7, 5))
+                    .unwrap_or_else(|e| panic!("{modifier:?} source: {e}"));
+                let tex = r.import_dmabuf(&buf, None).unwrap();
+                let got = draw_tex(&mut r, &tex, mode, src, dst, bt);
+                assert_close(&got, &want, 0, &format!("{modifier:?} {src:?} vs LINEAR"));
+            }
+        }
+    }
 }

@@ -53,7 +53,10 @@ pub use fence::SyncFileFence;
 
 use cmd::{Blend, CmdBuf, Rect, Tiling};
 use device::{Bo, Device, STREAM_WORDS};
-use geom::{DrawPlan, detile_region, filter_chain, plan_texture_draw};
+use geom::{
+    DrawPlan, detile_region, effective_transform, filter_chain, output_rect, plan_texture_draw, pre_image,
+    rect_inverse,
+};
 use scratch::ScratchPool;
 use surface::{MEM_STRIDE_ALIGN, PixFormat, Surface, check_size, validate_dmabuf};
 
@@ -197,15 +200,23 @@ pub struct EtnaFrame<'frame, 'buffer> {
     target: Arc<Surface>,
     cmd: CmdBuf,
     context_id: ContextId<EtnaTexture>,
+    /// The logical size: `transform.transform_size(mode size)`. Frame rects arrive in it.
     output_size: Size<i32, Physical>,
+    /// The output transform: logical rects map to the framebuffer through it ([`output_rect`]).
     transform: Transform,
     finished: bool,
     _target: PhantomData<&'frame mut EtnaTarget<'buffer>>,
 }
 
 impl EtnaFrame<'_, '_> {
+    /// The logical output rect, for clipping logical rects before they are mapped.
     fn bounds(&self) -> Rectangle<i32, Physical> {
-        Rectangle::from_size((self.target.width() as i32, self.target.height() as i32).into())
+        Rectangle::from_size(self.output_size)
+    }
+
+    /// Logical rect `r` in framebuffer coordinates.
+    fn to_fb(&self, r: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
+        output_rect(r, self.transform, self.output_size)
     }
 
     /// The LINEAR surface a filter blit of `src` from `surface` reads, `src` in its coordinates
@@ -260,6 +271,65 @@ impl EtnaFrame<'_, '_> {
         Ok((source, src, bounds))
     }
 
+    /// A filtered draw with effective transform `t != Normal`: filter `src` of `source` (LINEAR,
+    /// clamped to `bounds`) in buffer orientation into a scratch surface holding just the
+    /// pre-images of the windows (their bounding box), then blit it 1:1 with `t` onto each
+    /// framebuffer window, copied or blended. `dst` and the windows are framebuffer rects;
+    /// `format` is the texture's `(DE format, has_alpha)`, so an XRGB texture's scratch reads as
+    /// opaque. [`EtnaError::TooLarge`] when the scratch would exceed the core's size limit.
+    #[allow(clippy::too_many_arguments)]
+    fn filter_transformed(
+        &mut self,
+        source: &Arc<Surface>,
+        src: (f64, f64, f64, f64),
+        bounds: Rect,
+        dst: Rect,
+        t: Transform,
+        copy_windows: &[Rect],
+        blend_windows: &[Rect],
+        alpha: u8,
+        (format, has_alpha): (u32, bool),
+    ) -> Result<(), EtnaError> {
+        let pairs = |windows: &[Rect]| -> Vec<(Rect, Rect)> {
+            windows.iter().map(|&w| (pre_image(w, dst, t), w)).collect()
+        };
+        let (mut copy, mut blend) = (pairs(copy_windows), pairs(blend_windows));
+        let Some(bbox) = copy.iter().chain(&blend).map(|(p, _)| *p).reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            let (r, b) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+            Rect::new(x, y, r - x, b - y)
+        }) else {
+            return Ok(());
+        };
+        let renderer = &mut *self.renderer;
+        let scratch = renderer
+            .scratch
+            .acquire(&renderer.device, bbox.w as u32, bbox.h as u32)?;
+        for (p, _) in copy.iter_mut().chain(blend.iter_mut()) {
+            *p = Rect::new(p.x - bbox.x, p.y - bbox.y, p.w, p.h);
+        }
+        let pre = rect_inverse(t).transform_size(Size::<i32, Physical>::from((dst.w, dst.h)));
+        let into = Rect::new(-bbox.x, -bbox.y, pre.w, pre.h);
+        let windows: Vec<Rect> = copy.iter().chain(&blend).map(|(p, _)| *p).collect();
+        let to = scratch.desc(&mut self.cmd);
+        let from = source.desc(&mut self.cmd);
+        self.cmd
+            .filter(&to, &from, Blend::Copy, src, into, bounds, &windows);
+        // The rotated blit reads what the filter wrote.
+        self.cmd.barrier();
+        let target = self.target.desc(&mut self.cmd);
+        let mut from = scratch.desc(&mut self.cmd);
+        (from.format, from.has_alpha) = (format, has_alpha);
+        if !copy.is_empty() {
+            self.cmd.blit_transformed(&target, &from, Blend::Copy, t, &copy);
+        }
+        if !blend.is_empty() {
+            self.cmd
+                .blit_transformed(&target, &from, Blend::Over { global_alpha: alpha }, t, &blend);
+        }
+        Ok(())
+    }
+
     /// Submit everything recorded, split at op boundaries into streams that fit; the last
     /// fence covers all of them (one pipe, in order).
     /// Scratch surfaces this frame used are tagged with the result's fence.
@@ -295,7 +365,7 @@ impl Frame for EtnaFrame<'_, '_> {
     }
 
     fn clear(&mut self, color: Color32F, at: &[Rectangle<i32, Physical>]) -> Result<(), EtnaError> {
-        let rects: Vec<Rect> = at.iter().copied().map(to_rect).collect();
+        let rects: Vec<Rect> = at.iter().map(|r| to_rect(self.to_fb(*r))).collect();
         if rects.is_empty() {
             return Ok(());
         }
@@ -313,7 +383,10 @@ impl Frame for EtnaFrame<'_, '_> {
         let Some(area) = dst.intersection(self.bounds()) else {
             return Ok(());
         };
-        let rects: Vec<Rect> = absolute(damage, dst, area).into_iter().map(to_rect).collect();
+        let rects: Vec<Rect> = absolute(damage, dst, area)
+            .into_iter()
+            .map(|r| to_rect(self.to_fb(r)))
+            .collect();
         let argb = color_argb(color);
         if rects.is_empty() || argb == 0 {
             return Ok(());
@@ -330,7 +403,7 @@ impl Frame for EtnaFrame<'_, '_> {
             &src,
             Blend::Over { global_alpha: 255 },
             Rect::new(0, 0, 1, 1),
-            to_rect(dst),
+            to_rect(self.to_fb(dst)),
             &rects,
         );
         Ok(())
@@ -346,19 +419,18 @@ impl Frame for EtnaFrame<'_, '_> {
         src_transform: Transform,
         alpha: f32,
     ) -> Result<(), EtnaError> {
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if src_transform != Transform::Normal && !WARNED.swap(true, Ordering::Relaxed) {
-            warn!(
-                "etna: buffer transform {:?} not supported yet, drawing untransformed",
-                src_transform
-            );
-        }
         let surface = texture.surface.clone();
-        let damage = absolute(damage, dst, self.bounds());
+        // Logical damage and opaque regions, then everything in framebuffer coordinates.
+        let damage: Vec<_> = absolute(damage, dst, self.bounds())
+            .into_iter()
+            .map(|r| self.to_fb(r))
+            .collect();
         let opaque: Vec<_> = opaque_regions
             .iter()
-            .map(|r| Rectangle::new(r.loc + dst.loc, r.size))
+            .map(|r| self.to_fb(Rectangle::new(r.loc + dst.loc, r.size)))
             .collect();
+        let dst = self.to_fb(dst);
+        let e = effective_transform(src_transform, self.transform);
         let tex_size = (surface.width() as i32, surface.height() as i32).into();
         match plan_texture_draw(
             src,
@@ -368,20 +440,29 @@ impl Frame for EtnaFrame<'_, '_> {
             &opaque,
             alpha,
             surface.has_alpha(),
-            Transform::Normal,
+            e,
         ) {
             DrawPlan::Nothing => {}
             DrawPlan::Unscaled {
-                copy, blend, alpha, ..
+                copy,
+                blend,
+                alpha,
+                transform,
             } => {
                 let target = self.target.desc(&mut self.cmd);
                 let src = surface.desc(&mut self.cmd);
                 if !copy.is_empty() {
-                    self.cmd.blit(&target, &src, Blend::Copy, &copy);
+                    self.cmd
+                        .blit_transformed(&target, &src, Blend::Copy, transform, &copy);
                 }
                 if !blend.is_empty() {
-                    self.cmd
-                        .blit(&target, &src, Blend::Over { global_alpha: alpha }, &blend);
+                    self.cmd.blit_transformed(
+                        &target,
+                        &src,
+                        Blend::Over { global_alpha: alpha },
+                        transform,
+                        &blend,
+                    );
                 }
             }
             DrawPlan::Filtered {
@@ -390,11 +471,14 @@ impl Frame for EtnaFrame<'_, '_> {
                 copy_windows,
                 blend_windows,
                 alpha,
-                ..
+                transform,
             } => {
+                // The filter runs in buffer orientation: onto `dst_rect`'s pre-image.
+                let pre = rect_inverse(transform)
+                    .transform_size(Size::<i32, Physical>::from((dst_rect.w, dst_rect.h)));
                 // Not drawable within the filter's measured scales and sizes: skip the draw,
                 // never fail the frame (the destination is client-controlled).
-                let Some(chain) = filter_chain(src.2, src.3, dst_rect.w, dst_rect.h) else {
+                let Some(chain) = filter_chain(src.2, src.3, pre.w, pre.h) else {
                     warn_skipped_draw(src, dst_rect);
                     return Ok(());
                 };
@@ -405,22 +489,39 @@ impl Frame for EtnaFrame<'_, '_> {
                     }
                     r => r?,
                 };
-                let target = self.target.desc(&mut self.cmd);
-                let from = source.desc(&mut self.cmd);
-                if !copy_windows.is_empty() {
-                    self.cmd
-                        .filter(&target, &from, Blend::Copy, src, dst_rect, bounds, &copy_windows);
+                if transform == Transform::Normal {
+                    let target = self.target.desc(&mut self.cmd);
+                    let from = source.desc(&mut self.cmd);
+                    if !copy_windows.is_empty() {
+                        self.cmd
+                            .filter(&target, &from, Blend::Copy, src, dst_rect, bounds, &copy_windows);
+                    }
+                    if !blend_windows.is_empty() {
+                        self.cmd.filter(
+                            &target,
+                            &from,
+                            Blend::Over { global_alpha: alpha },
+                            src,
+                            dst_rect,
+                            bounds,
+                            &blend_windows,
+                        );
+                    }
+                    return Ok(());
                 }
-                if !blend_windows.is_empty() {
-                    self.cmd.filter(
-                        &target,
-                        &from,
-                        Blend::Over { global_alpha: alpha },
-                        src,
-                        dst_rect,
-                        bounds,
-                        &blend_windows,
-                    );
+                match self.filter_transformed(
+                    &source,
+                    src,
+                    bounds,
+                    dst_rect,
+                    transform,
+                    &copy_windows,
+                    &blend_windows,
+                    alpha,
+                    surface.desc_format(),
+                ) {
+                    Err(EtnaError::TooLarge) => warn_skipped_draw(src, dst_rect),
+                    r => r?,
                 }
             }
         }
@@ -606,14 +707,11 @@ impl Renderer for EtnaRenderer {
     where
         'buffer: 'frame,
     {
-        if dst_transform != Transform::Normal {
-            return Err(EtnaError::Unsupported("output transform"));
-        }
         Ok(EtnaFrame {
             context_id: self.context_id.clone(),
             target: framebuffer.surface.clone(),
             cmd: CmdBuf::default(),
-            output_size,
+            output_size: dst_transform.transform_size(output_size),
             transform: dst_transform,
             finished: false,
             renderer: self,
@@ -969,6 +1067,11 @@ pub mod test_support {
     /// Number of scratch surfaces the renderer's de-tile pool holds.
     pub fn scratch_len(r: &super::EtnaRenderer) -> usize {
         r.scratch.len()
+    }
+
+    /// The largest width and height (each over all entries) of the renderer's scratch pool.
+    pub fn scratch_max_size(r: &super::EtnaRenderer) -> (u32, u32) {
+        r.scratch.max_size()
     }
 
     /// Number of live entries in the renderer's dmabuf import cache.

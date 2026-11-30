@@ -156,6 +156,13 @@ impl<T: Clone> ScratchPool<T> {
         self.entries.len()
     }
 
+    /// The largest width and the largest height of the items in the pool (`(0, 0)` if empty).
+    pub(crate) fn max_size(&self) -> (u32, u32) {
+        self.entries
+            .iter()
+            .fold((0, 0), |(w, h), e| (w.max(e.width), h.max(e.height)))
+    }
+
     /// Bytes in the pool.
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {

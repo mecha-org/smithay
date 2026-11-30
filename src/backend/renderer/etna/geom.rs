@@ -69,8 +69,6 @@ pub(crate) fn rect_inverse(t: Transform) -> Transform {
 
 /// A logical-space rect `r` of an output with transform `t` and logical size `logical`, in
 /// framebuffer coordinates (as Pixman maps it).
-// Used by the frame once it maps output transforms (phase 4, Task 3).
-#[allow(dead_code)]
 pub(crate) fn output_rect(
     r: Rectangle<i32, Physical>,
     t: Transform,
@@ -82,8 +80,6 @@ pub(crate) fn output_rect(
 /// The transform a texture draw applies to the buffer, from its buffer transform and the
 /// output transform: Pixman's table, keyed by `(src_transform.invert(), output_transform)`
 /// (Pixman's own convention; GLES on the device is the final authority).
-// Used by the frame once it maps buffer transforms (phase 4, Task 3).
-#[allow(dead_code)]
 pub(crate) fn effective_transform(src_transform: Transform, output_transform: Transform) -> Transform {
     use Transform as T;
     match (src_transform.invert(), output_transform) {

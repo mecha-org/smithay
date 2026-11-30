@@ -352,20 +352,13 @@ pub fn gles_pattern(
     Ok(dmabuf)
 }
 
-/// Render into `dmabuf` with smithay's GlesRenderer on renderD128: each `(x, y, w, h, argb)` is
-/// a GL clear. Waits for the GPU. The same buffer can be redrawn, as a client would.
+/// smithay's GlesRenderer on renderD128 (the 3D GPU), on a fresh EGL display and context.
 #[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
-pub fn gles_fill(
-    dmabuf: &mut smithay::backend::allocator::dmabuf::Dmabuf,
-    rects: &[(i32, i32, i32, i32, u32)],
-) -> Result<(), String> {
-    use smithay::{
-        backend::{
-            allocator::{Buffer, gbm::GbmDevice},
-            egl::{EGLContext, EGLDisplay},
-            renderer::{Bind, Color32F, Frame, Renderer, gles::GlesRenderer},
-        },
-        utils::{Rectangle, Transform},
+pub fn gles_renderer() -> Result<smithay::backend::renderer::gles::GlesRenderer, String> {
+    use smithay::backend::{
+        allocator::gbm::GbmDevice,
+        egl::{EGLContext, EGLDisplay},
+        renderer::gles::GlesRenderer,
     };
     let e = |e: &dyn std::fmt::Display| e.to_string();
     let file = std::fs::OpenOptions::new()
@@ -379,24 +372,159 @@ pub fn gles_fill(
     let display = unsafe { EGLDisplay::new(gbm.clone()) }.map_err(|x| e(&x))?;
     let ctx = EGLContext::new(&display).map_err(|x| e(&x))?;
     // SAFETY: a fresh context, current on this thread only.
-    let mut gles = unsafe { GlesRenderer::new(ctx) }.map_err(|x| e(&x))?;
+    unsafe { GlesRenderer::new(ctx) }.map_err(|x| e(&x))
+}
+
+/// Render into `dmabuf` with smithay's GlesRenderer on renderD128: each `(x, y, w, h, argb)` is
+/// a GL clear. Waits for the GPU. The same buffer can be redrawn, as a client would.
+#[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
+pub fn gles_fill(
+    dmabuf: &mut smithay::backend::allocator::dmabuf::Dmabuf,
+    rects: &[(i32, i32, i32, i32, u32)],
+) -> Result<(), String> {
+    use smithay::{backend::allocator::Buffer, utils::Transform};
+    let mut gles = gles_renderer()?;
     let size = dmabuf.size();
-    let mut fb = gles.bind(dmabuf).map_err(|x| e(&x))?;
-    let mut frame = gles
-        .render(&mut fb, (size.w, size.h).into(), Transform::Normal)
-        .map_err(|x| e(&x))?;
-    for &(x, y, rw, rh, c) in rects {
-        let ch = |s: u32| ((c >> s) & 255) as f32 / 255.0;
-        frame
-            .clear(
-                Color32F::new(ch(16), ch(8), ch(0), ch(24)),
-                &[Rectangle::new((x, y).into(), (rw, rh).into())],
-            )
-            .map_err(|x| e(&x))?;
+    let ops: Vec<SceneOp> = rects
+        .iter()
+        .map(|&(x, y, w, h, argb)| SceneOp::Clear {
+            argb,
+            rects: vec![(x, y, w, h)],
+        })
+        .collect();
+    render_scene(
+        &mut gles,
+        dmabuf,
+        (size.w, size.h).into(),
+        Transform::Normal,
+        &ops,
+    )
+    .map_err(|x| x.to_string())
+}
+
+/// One draw of a test scene. Rects are `(x, y, w, h)` in logical output coordinates (damage and
+/// opaque regions relative to `dst`), colours premultiplied `0xAARRGGBB`.
+#[derive(Debug, Clone)]
+pub enum SceneOp {
+    /// `Frame::clear` of `rects`.
+    Clear {
+        argb: u32,
+        rects: Vec<(i32, i32, i32, i32)>,
+    },
+    /// `Frame::draw_solid`.
+    Solid {
+        dst: (i32, i32, i32, i32),
+        damage: Vec<(i32, i32, i32, i32)>,
+        argb: u32,
+    },
+    /// `Frame::render_texture_from_to` of `img`, imported with `ImportMem` as `fourcc`
+    /// (ARGB8888 or XRGB8888).
+    Texture {
+        img: Img,
+        fourcc: smithay::backend::allocator::Fourcc,
+        src: (f64, f64, f64, f64),
+        dst: (i32, i32, i32, i32),
+        damage: Vec<(i32, i32, i32, i32)>,
+        opaque: Vec<(i32, i32, i32, i32)>,
+        transform: smithay::utils::Transform,
+        alpha: f32,
+    },
+}
+
+/// `argb` (premultiplied) as a colour.
+pub fn color(argb: u32) -> smithay::backend::renderer::Color32F {
+    let ch = |s: u32| ((argb >> s) & 255) as f32 / 255.0;
+    smithay::backend::renderer::Color32F::new(ch(16), ch(8), ch(0), ch(24))
+}
+
+/// Render `ops` into `target` in one frame of `r` with output mode `mode` and output transform
+/// `output`, then wait for it. Runs unchanged on the etna and the GLES renderer.
+#[cfg(feature = "backend_gbm")]
+pub fn render_scene<R>(
+    r: &mut R,
+    target: &mut smithay::backend::allocator::dmabuf::Dmabuf,
+    mode: smithay::utils::Size<i32, smithay::utils::Physical>,
+    output: smithay::utils::Transform,
+    ops: &[SceneOp],
+) -> Result<(), R::Error>
+where
+    R: smithay::backend::renderer::Renderer
+        + smithay::backend::renderer::ImportMem
+        + smithay::backend::renderer::Bind<smithay::backend::allocator::dmabuf::Dmabuf>,
+{
+    use smithay::{
+        backend::renderer::Frame,
+        utils::{Physical, Rectangle},
+    };
+    let rect =
+        |(x, y, w, h): (i32, i32, i32, i32)| Rectangle::<i32, Physical>::new((x, y).into(), (w, h).into());
+    let rects = |v: &[(i32, i32, i32, i32)]| v.iter().copied().map(rect).collect::<Vec<_>>();
+    let mut textures = Vec::new();
+    for op in ops {
+        if let SceneOp::Texture { img, fourcc, .. } = op {
+            textures.push(r.import_memory(
+                &img.bytes(),
+                *fourcc,
+                (img.w as i32, img.h as i32).into(),
+                false,
+            )?);
+        }
     }
-    let sync = frame.finish().map_err(|x| e(&x))?;
-    sync.wait().map_err(|x| e(&x))?;
+    let sync = {
+        let mut fb = r.bind(target)?;
+        let mut frame = r.render(&mut fb, mode, output)?;
+        let mut tex = textures.iter();
+        for op in ops {
+            match op {
+                SceneOp::Clear { argb, rects: at } => frame.clear(color(*argb), &rects(at))?,
+                SceneOp::Solid { dst, damage, argb } => {
+                    frame.draw_solid(rect(*dst), &rects(damage), color(*argb))?
+                }
+                SceneOp::Texture {
+                    src,
+                    dst,
+                    damage,
+                    opaque,
+                    transform,
+                    alpha,
+                    ..
+                } => frame.render_texture_from_to(
+                    tex.next().expect("imported above"),
+                    Rectangle::new((src.0, src.1).into(), (src.2, src.3).into()),
+                    rect(*dst),
+                    &rects(damage),
+                    &rects(opaque),
+                    *transform,
+                    *alpha,
+                )?,
+            }
+        }
+        frame.finish()?
+    };
+    // A fence wait only fails when interrupted; the readback after it would show it.
+    let _ = sync.wait();
     Ok(())
+}
+
+/// Per-channel absolute differences of `a` and `b`: (mean over the pixels where `mask` holds,
+/// max over all pixels).
+pub fn diff_stats(a: &Img, b: &Img, mask: impl Fn(usize, usize) -> bool) -> (f64, u32) {
+    assert_eq!((a.w, a.h), (b.w, b.h), "diff_stats: size");
+    let (mut sum, mut n, mut max) = (0u64, 0u64, 0u32);
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let (p, q) = (a.get(x, y), b.get(x, y));
+            for s in (0..32).step_by(8) {
+                let d = (((p >> s) & 255) as i32 - ((q >> s) & 255) as i32).unsigned_abs();
+                max = max.max(d);
+                if mask(x, y) {
+                    sum += d as u64;
+                    n += 1;
+                }
+            }
+        }
+    }
+    (if n == 0 { 0.0 } else { sum as f64 / n as f64 }, max)
 }
 
 /// The `(x, y, w, h, argb)` clears of [`blocks`]`(w, h, nx, ny)`.
