@@ -13,6 +13,7 @@ use super::{cmd::Rect, surface::MAX_DIM};
 pub(crate) enum DrawPlan {
     /// 1:1: `(src rect, dst rect)` pairs, copied or blended, ready for
     /// `CmdBuf::blit_transformed` with `transform` (`dst.size == transform.transform_size(src.size)`).
+    /// Every src rect lies inside the texture: a source larger than it is trimmed to it.
     Unscaled {
         copy: Vec<(Rect, Rect)>,
         blend: Vec<(Rect, Rect)>,
@@ -273,22 +274,47 @@ pub(crate) fn plan_texture_draw(
         && whole(src.loc.y);
     let dst_rect = to_rect(dst);
     if unscaled {
-        // Integer source origin, kept inside the texture where the size allows.
-        let clamp = |v: f64, len: i32, tex: i32| (v.round() as i32).clamp(0, (tex - len).max(0));
+        // Integer source origin, moved inside the texture where the size allows; a source
+        // larger than the texture keeps its origin and is trimmed to it below.
+        let clamp = |v: f64, len: i32, tex: i32| {
+            let v = v.round() as i32;
+            if len <= tex { v.clamp(0, tex - len) } else { v }
+        };
         let sx = clamp(src.loc.x, pre.w, tex_size.w);
         let sy = clamp(src.loc.y, pre.h, tex_size.h);
+        // Only the destination pixels whose source lies in the texture are drawn: the kept
+        // source part, relative to the source origin, mapped to the framebuffer.
+        let Some(kept) = Rect::new(sx, sy, pre.w, pre.h).intersect(&Rect::new(0, 0, tex_size.w, tex_size.h))
+        else {
+            return DrawPlan::Nothing;
+        };
+        let sub = transform.transform_rect_in(
+            Rectangle::<i32, Physical>::new((kept.x - sx, kept.y - sy).into(), (kept.w, kept.h).into()),
+            &pre,
+        );
+        let sub = Rect::new(
+            dst_rect.x + sub.loc.x,
+            dst_rect.y + sub.loc.y,
+            sub.size.w,
+            sub.size.h,
+        );
         let pairs = |rects: Vec<Rect>| -> Vec<(Rect, Rect)> {
             rects
-                .into_iter()
+                .iter()
+                .filter_map(|w| w.intersect(&sub))
                 .map(|w| {
                     let p = pre_image(w, dst_rect, transform);
                     (Rect::new(sx + p.x, sy + p.y, p.w, p.h), w)
                 })
                 .collect()
         };
+        let (copy, blend) = (pairs(copy), pairs(blend));
+        if copy.is_empty() && blend.is_empty() {
+            return DrawPlan::Nothing;
+        }
         return DrawPlan::Unscaled {
-            copy: pairs(copy),
-            blend: pairs(blend),
+            copy,
+            blend,
             alpha: a,
             transform,
         };
@@ -1005,6 +1031,73 @@ mod tests {
             assert_eq!(e.flipped(), t.flipped(), "{t:?}");
             assert_eq!(e.degrees() % 180, t.degrees() % 180, "{t:?}");
         }
+    }
+
+    #[test]
+    fn unscaled_src_larger_than_texture_is_trimmed() {
+        // A crop bigger than the buffer: only the part the texture covers is copied.
+        let (copy, blend, _) = unscaled(plan_texture_draw(
+            srcf(0.0, 0.0, 100.0, 100.0),
+            tex(80, 80),
+            r(0, 0, 100, 100),
+            &[r(0, 0, 100, 100)],
+            &[],
+            1.0,
+            false,
+            Transform::Normal,
+        ));
+        assert!(blend.is_empty());
+        assert_eq!(copy, vec![(Rect::new(0, 0, 80, 80), Rect::new(0, 0, 80, 80))]);
+    }
+
+    #[test]
+    fn unscaled_rotated_overhanging_src_stays_in_texture() {
+        // src (3, -2, 20, 10) of a 15x6 texture under _90: overhangs on both axes.
+        let (ox, oy) = (3, -2);
+        let t = Transform::_90;
+        let dst = Rect::new(100, 50, 10, 20);
+        let p = plan_texture_draw(
+            srcf(ox as f64, oy as f64, 20.0, 10.0),
+            tex(15, 6),
+            r(dst.x, dst.y, dst.w, dst.h),
+            &[r(90, 40, 40, 40)],
+            &[],
+            1.0,
+            false,
+            t,
+        );
+        let DrawPlan::Unscaled {
+            copy,
+            blend,
+            transform,
+            ..
+        } = p
+        else {
+            panic!("expected Unscaled, got {p:?}");
+        };
+        assert_eq!(transform, t);
+        assert!(blend.is_empty());
+        let texr = Rect::new(0, 0, 15, 6);
+        for (s, d) in &copy {
+            // Inside the texture and the dst, sizes related by t, mapped as the blit maps.
+            assert_eq!(s.intersect(&texr), Some(*s), "{s:?}");
+            assert_eq!(d.intersect(&dst), Some(*d), "{d:?}");
+            let sz = t.transform_size(Size::<i32, Physical>::from((s.w, s.h)));
+            assert_eq!((d.w, d.h), (sz.w, sz.h));
+            let pi = pre_image(*d, dst, t);
+            assert_eq!(*s, Rect::new(pi.x + ox, pi.y + oy, pi.w, pi.h));
+        }
+        // Every dst pixel whose source pixel is in the texture is drawn exactly once, no other.
+        let ds: Vec<Rect> = copy.iter().map(|p| p.1).collect();
+        for y in dst.y..dst.y + dst.h {
+            for x in dst.x..dst.x + dst.w {
+                let pi = pre_image(Rect::new(x, y, 1, 1), dst, t);
+                let (sx, sy) = (pi.x + ox, pi.y + oy);
+                let inside = (0..15).contains(&sx) && (0..6).contains(&sy);
+                assert_eq!(covers(&ds, x, y), inside as usize, "({x},{y})");
+            }
+        }
+        assert_eq!(area(&ds), 12 * 6);
     }
 
     #[test]
