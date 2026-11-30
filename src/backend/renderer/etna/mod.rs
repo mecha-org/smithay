@@ -360,9 +360,20 @@ impl Frame for EtnaFrame<'_, '_> {
             .map(|r| Rectangle::new(r.loc + dst.loc, r.size))
             .collect();
         let tex_size = (surface.width() as i32, surface.height() as i32).into();
-        match plan_texture_draw(src, tex_size, dst, &damage, &opaque, alpha, surface.has_alpha()) {
+        match plan_texture_draw(
+            src,
+            tex_size,
+            dst,
+            &damage,
+            &opaque,
+            alpha,
+            surface.has_alpha(),
+            Transform::Normal,
+        ) {
             DrawPlan::Nothing => {}
-            DrawPlan::Unscaled { copy, blend, alpha } => {
+            DrawPlan::Unscaled {
+                copy, blend, alpha, ..
+            } => {
                 let target = self.target.desc(&mut self.cmd);
                 let src = surface.desc(&mut self.cmd);
                 if !copy.is_empty() {
@@ -379,6 +390,7 @@ impl Frame for EtnaFrame<'_, '_> {
                 copy_windows,
                 blend_windows,
                 alpha,
+                ..
             } => {
                 // Not drawable within the filter's measured scales and sizes: skip the draw,
                 // never fail the frame (the destination is client-controlled).

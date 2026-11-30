@@ -4,28 +4,32 @@
 //! All rectangles here are in target (absolute physical) coordinates; the frame translates
 //! smithay's dst-relative damage and opaque regions before calling in.
 
-use crate::utils::{Buffer as BufferCoord, Physical, Rectangle, Size};
+use crate::utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform};
 
 use super::{cmd::Rect, surface::MAX_DIM};
 
 /// How one `render_texture_from_to` turns into 2D-core ops.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DrawPlan {
-    /// 1:1: `(src rect, dst rect)` pairs, copied or blended.
+    /// 1:1: `(src rect, dst rect)` pairs, copied or blended, ready for
+    /// `CmdBuf::blit_transformed` with `transform` (`dst.size == transform.transform_size(src.size)`).
     Unscaled {
         copy: Vec<(Rect, Rect)>,
         blend: Vec<(Rect, Rect)>,
         alpha: u8,
+        transform: Transform,
     },
-    /// Bilinear filter blit of `src` (`x, y, w, h` in source pixels, fractional) onto `dst`,
-    /// writing only inside the windows (damage ∩ `dst`), copied or blended. For a scaled or
-    /// sub-pixel source.
+    /// Bilinear filter blit of `src` (`x, y, w, h` in source pixels, fractional, inside the
+    /// texture) onto `dst` through `transform`, writing only inside the windows (damage ∩
+    /// `dst`, framebuffer coordinates), copied or blended. For a scaled or sub-pixel source.
+    /// `src` and `dst` are trimmed to what the texture covers ([`trim_to_texture`]).
     Filtered {
         src: (f64, f64, f64, f64),
         dst: Rect,
         copy_windows: Vec<Rect>,
         blend_windows: Vec<Rect>,
         alpha: u8,
+        transform: Transform,
     },
     /// Nothing visible to draw.
     Nothing,
@@ -52,12 +56,176 @@ pub(crate) fn alpha_u8(alpha: f32) -> u8 {
     (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// The inverse of `t` under the rect form (`transform_rect_in`): `_90` and `_270` swap, every
+/// other transform is its own inverse. Not `Transform::invert`, which also swaps `Flipped90` and
+/// `Flipped270` (the point form's inverse).
+pub(crate) fn rect_inverse(t: Transform) -> Transform {
+    match t {
+        Transform::_90 => Transform::_270,
+        Transform::_270 => Transform::_90,
+        t => t,
+    }
+}
+
+/// A logical-space rect `r` of an output with transform `t` and logical size `logical`, in
+/// framebuffer coordinates (as Pixman maps it).
+// Used by the frame once it maps output transforms (phase 4, Task 3).
+#[allow(dead_code)]
+pub(crate) fn output_rect(
+    r: Rectangle<i32, Physical>,
+    t: Transform,
+    logical: Size<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    t.transform_rect_in(r, &logical)
+}
+
+/// The transform a texture draw applies to the buffer, from its buffer transform and the
+/// output transform: Pixman's table, keyed by `(src_transform.invert(), output_transform)`
+/// (Pixman's own convention; GLES on the device is the final authority).
+// Used by the frame once it maps buffer transforms (phase 4, Task 3).
+#[allow(dead_code)]
+pub(crate) fn effective_transform(src_transform: Transform, output_transform: Transform) -> Transform {
+    use Transform as T;
+    match (src_transform.invert(), output_transform) {
+        (T::Normal, o) => o,
+
+        (T::_90, T::Normal) => T::_270,
+        (T::_90, T::_90) => T::Normal,
+        (T::_90, T::_180) => T::_90,
+        (T::_90, T::_270) => T::_180,
+        (T::_90, T::Flipped) => T::Flipped90,
+        (T::_90, T::Flipped90) => T::Flipped180,
+        (T::_90, T::Flipped180) => T::Flipped270,
+        (T::_90, T::Flipped270) => T::Flipped,
+
+        (T::_180, T::Normal) => T::_180,
+        (T::_180, T::_90) => T::_270,
+        (T::_180, T::_180) => T::Normal,
+        (T::_180, T::_270) => T::_90,
+        (T::_180, T::Flipped) => T::Flipped180,
+        (T::_180, T::Flipped90) => T::Flipped270,
+        (T::_180, T::Flipped180) => T::Flipped,
+        (T::_180, T::Flipped270) => T::Flipped90,
+
+        (T::_270, T::Normal) => T::_90,
+        (T::_270, T::_90) => T::_180,
+        (T::_270, T::_180) => T::_270,
+        (T::_270, T::_270) => T::Normal,
+        (T::_270, T::Flipped) => T::Flipped270,
+        (T::_270, T::Flipped90) => T::Flipped,
+        (T::_270, T::Flipped180) => T::Flipped90,
+        (T::_270, T::Flipped270) => T::Flipped180,
+
+        (T::Flipped, T::Normal) => T::Flipped,
+        (T::Flipped, T::_90) => T::Flipped90,
+        (T::Flipped, T::_180) => T::Flipped180,
+        (T::Flipped, T::_270) => T::Flipped270,
+        (T::Flipped, T::Flipped) => T::Normal,
+        (T::Flipped, T::Flipped90) => T::_90,
+        (T::Flipped, T::Flipped180) => T::_180,
+        (T::Flipped, T::Flipped270) => T::_270,
+
+        (T::Flipped90, T::Normal) => T::Flipped90,
+        (T::Flipped90, T::_90) => T::Flipped180,
+        (T::Flipped90, T::_180) => T::Flipped270,
+        (T::Flipped90, T::_270) => T::Flipped,
+        (T::Flipped90, T::Flipped) => T::_270,
+        (T::Flipped90, T::Flipped90) => T::Normal,
+        (T::Flipped90, T::Flipped180) => T::_90,
+        (T::Flipped90, T::Flipped270) => T::_180,
+
+        (T::Flipped180, T::Normal) => T::Flipped180,
+        (T::Flipped180, T::_90) => T::Flipped270,
+        (T::Flipped180, T::_180) => T::Flipped,
+        (T::Flipped180, T::_270) => T::Flipped90,
+        (T::Flipped180, T::Flipped) => T::_180,
+        (T::Flipped180, T::Flipped90) => T::_270,
+        (T::Flipped180, T::Flipped180) => T::Normal,
+        (T::Flipped180, T::Flipped270) => T::_90,
+
+        (T::Flipped270, T::Normal) => T::Flipped270,
+        (T::Flipped270, T::_90) => T::Flipped,
+        (T::Flipped270, T::_180) => T::Flipped90,
+        (T::Flipped270, T::_270) => T::Flipped180,
+        (T::Flipped270, T::Flipped) => T::_90,
+        (T::Flipped270, T::Flipped90) => T::_180,
+        (T::Flipped270, T::Flipped180) => T::_270,
+        (T::Flipped270, T::Flipped270) => T::Normal,
+    }
+}
+
+/// Where the framebuffer `window` (inside `dst`) comes from when `dst` shows its source through
+/// `t`: a rect in `dst`'s buffer-orientation space, of size `rect_inverse(t).transform_size(dst
+/// size)` and origin 0. The inverse of the blit mapping (`transform_rect_in`, never the point form).
+pub(crate) fn pre_image(window: Rect, dst: Rect, t: Transform) -> Rect {
+    let w: Rectangle<i32, Physical> = Rectangle::new(
+        (window.x - dst.x, window.y - dst.y).into(),
+        (window.w, window.h).into(),
+    );
+    to_rect(rect_inverse(t).transform_rect_in(w, &(dst.w, dst.h).into()))
+}
+
+/// Margin for float noise in [`trim_to_texture`]'s pixel counts.
+const TRIM_EPS: f64 = 1e-9;
+
+/// One axis of [`trim_to_texture`]: the kept destination pixels `i0..i1` and the source span
+/// `(x, w)` that maps exactly onto them.
+fn trim_axis(x0: f64, w: f64, dst: i32, tex: i32) -> Option<(f64, f64, i32, i32)> {
+    let step = w / dst as f64;
+    let tex = tex as f64;
+    // Destination pixel i covers [x0 + i·step, x0 + (i+1)·step] of the source.
+    // - Near side: keep the pixels whose footprint starts at >= 0, so the kept source rect
+    //   starts at >= 0 by construction. The VR origin register is unsigned, and the first pass
+    //   of a chained downscale samples at a smaller step than the last, so the first sample
+    //   centre alone being >= 0 would not do.
+    // - Far side: keep the pixels whose footprint starts inside the texture. One whose sample
+    //   centre lies a little past the edge is drawn edge-clamped (the filter clamps to the
+    //   de-tile region, itself clamped to the texture), as phase 3 and GLES do.
+    let lo = (-x0 / step - TRIM_EPS).ceil().max(0.0);
+    let hi = ((tex - x0) / step - TRIM_EPS).ceil().min(dst as f64);
+    if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+        return None;
+    }
+    let (i0, i1) = (lo as i32, hi as i32);
+    let start = if i0 == 0 {
+        x0
+    } else {
+        (x0 + i0 as f64 * step).max(0.0)
+    };
+    let end = if i1 == dst { x0 + w } else { x0 + i1 as f64 * step };
+    Some((start, end - start, i0, i1))
+}
+
+/// Trim a filter blit of `src` onto a `dst_w`×`dst_h` destination (both in buffer orientation)
+/// to the part the `tex` texture covers, per axis (`step = src_w / dst_w`, destination pixel
+/// `i` covering source `[x0 + i·step, x0 + (i+1)·step]`): on the near side keep the pixels whose
+/// footprint starts at `>= 0` (so the returned origin is `>= 0` by construction), on the far side
+/// those whose footprint starts before `tex_w` (sample centres up to half a step past the edge
+/// draw edge-clamped). Returns the source rect that maps exactly onto the kept sub-rect (same
+/// step, so the kept pixels sample exactly as before) and the sub-rect (relative to the
+/// destination); `None` if nothing is left. A source inside the texture comes back unchanged.
+pub(crate) fn trim_to_texture(
+    src: (f64, f64, f64, f64),
+    dst_w: i32,
+    dst_h: i32,
+    tex: Size<i32, BufferCoord>,
+) -> Option<((f64, f64, f64, f64), Rect)> {
+    if dst_w <= 0 || dst_h <= 0 || !(src.2 > 0.0 && src.3 > 0.0) {
+        return None;
+    }
+    let (x, w, i0, i1) = trim_axis(src.0, src.2, dst_w, tex.w)?;
+    let (y, h, j0, j1) = trim_axis(src.1, src.3, dst_h, tex.h)?;
+    Some(((x, y, w, h), Rect::new(i0, j0, i1 - i0, j1 - j0)))
+}
+
 /// Plan drawing `src` of a `tex_size` texture onto `dst`, limited to `damage`.
 ///
-/// `damage` and `opaque` are in target coordinates (not relative to `dst`). Damage is clipped
-/// to `dst`; empty results are dropped. With `alpha == 1`, regions where the texture is known to
-/// be opaque (no alpha channel, or inside `opaque`) are copied, the rest blended; with
-/// `alpha < 1` everything blends.
+/// `dst`, `damage` and `opaque` are in framebuffer coordinates (not relative to `dst`), and
+/// `transform` is the effective transform ([`effective_transform`]): the source shows on `dst`
+/// as `transform` maps it. Damage is clipped to `dst`; empty results are dropped. With
+/// `alpha == 1`, regions where the texture is known to be opaque (no alpha channel, or inside
+/// `opaque`) are copied, the rest blended; with `alpha < 1` everything blends.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_texture_draw(
     src: Rectangle<f64, BufferCoord>,
     tex_size: Size<i32, BufferCoord>,
@@ -66,6 +234,7 @@ pub(crate) fn plan_texture_draw(
     opaque: &[Rectangle<i32, Physical>],
     alpha: f32,
     tex_has_alpha: bool,
+    transform: Transform,
 ) -> DrawPlan {
     let a = alpha_u8(alpha);
     let src_ok = src.loc.x.is_finite()
@@ -99,36 +268,68 @@ pub(crate) fn plan_texture_draw(
     let copy: Vec<Rect> = copy.into_iter().filter(non_empty).map(to_rect).collect();
     let blend: Vec<Rect> = blend.into_iter().filter(non_empty).map(to_rect).collect();
 
+    // dst's size in buffer orientation: what the source must measure to be 1:1.
+    let pre = rect_inverse(transform).transform_size(dst.size);
     let whole = |v: f64| (v - v.round()).abs() < UNSCALED_EPS;
-    let unscaled = (src.size.w - dst.size.w as f64).abs() < UNSCALED_EPS
-        && (src.size.h - dst.size.h as f64).abs() < UNSCALED_EPS
+    let unscaled = (src.size.w - pre.w as f64).abs() < UNSCALED_EPS
+        && (src.size.h - pre.h as f64).abs() < UNSCALED_EPS
         && whole(src.loc.x)
         && whole(src.loc.y);
+    let dst_rect = to_rect(dst);
     if unscaled {
         // Integer source origin, kept inside the texture where the size allows.
         let clamp = |v: f64, len: i32, tex: i32| (v.round() as i32).clamp(0, (tex - len).max(0));
-        let sx = clamp(src.loc.x, dst.size.w, tex_size.w);
-        let sy = clamp(src.loc.y, dst.size.h, tex_size.h);
-        let (dx, dy) = (sx - dst.loc.x, sy - dst.loc.y);
+        let sx = clamp(src.loc.x, pre.w, tex_size.w);
+        let sy = clamp(src.loc.y, pre.h, tex_size.h);
         let pairs = |rects: Vec<Rect>| -> Vec<(Rect, Rect)> {
             rects
                 .into_iter()
-                .map(|d| (Rect::new(d.x + dx, d.y + dy, d.w, d.h), d))
+                .map(|w| {
+                    let p = pre_image(w, dst_rect, transform);
+                    (Rect::new(sx + p.x, sy + p.y, p.w, p.h), w)
+                })
                 .collect()
         };
         return DrawPlan::Unscaled {
             copy: pairs(copy),
             blend: pairs(blend),
             alpha: a,
+            transform,
         };
     }
 
+    // Only the destination pixels the texture covers are drawn (see `trim_to_texture`); the
+    // trimmed sub-rect is in buffer orientation, mapped back to the framebuffer.
+    let Some((src, sub)) = trim_to_texture(
+        (src.loc.x, src.loc.y, src.size.w, src.size.h),
+        pre.w,
+        pre.h,
+        tex_size,
+    ) else {
+        return DrawPlan::Nothing;
+    };
+    let sub = transform.transform_rect_in(
+        Rectangle::<i32, Physical>::new((sub.x, sub.y).into(), (sub.w, sub.h).into()),
+        &pre,
+    );
+    let dst = Rect::new(
+        dst_rect.x + sub.loc.x,
+        dst_rect.y + sub.loc.y,
+        sub.size.w,
+        sub.size.h,
+    );
+    let clip = |rects: Vec<Rect>| -> Vec<Rect> { rects.iter().filter_map(|w| w.intersect(&dst)).collect() };
+    let (copy_windows, blend_windows) = (clip(copy), clip(blend));
+    if copy_windows.is_empty() && blend_windows.is_empty() {
+        return DrawPlan::Nothing;
+    }
     DrawPlan::Filtered {
-        src: (src.loc.x, src.loc.y, src.size.w, src.size.h),
-        dst: to_rect(dst),
-        copy_windows: copy,
-        blend_windows: blend,
+        src,
+        dst,
+        copy_windows,
+        blend_windows,
         alpha: a,
+        transform,
     }
 }
 
@@ -285,7 +486,12 @@ mod tests {
 
     fn unscaled(p: DrawPlan) -> (Vec<(Rect, Rect)>, Vec<(Rect, Rect)>, u8) {
         match p {
-            DrawPlan::Unscaled { copy, blend, alpha } => (copy, blend, alpha),
+            DrawPlan::Unscaled {
+                copy,
+                blend,
+                alpha,
+                transform: Transform::Normal,
+            } => (copy, blend, alpha),
             p => panic!("expected Unscaled, got {p:?}"),
         }
     }
@@ -301,6 +507,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         let (copy, blend, _) = unscaled(p);
         assert!(blend.is_empty());
@@ -317,6 +524,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         let (copy, blend, _) = unscaled(p);
         assert!(blend.is_empty());
@@ -333,6 +541,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         let (copy, blend, alpha) = unscaled(p);
         assert_eq!(alpha, 255);
@@ -353,6 +562,7 @@ mod tests {
             &[r(10, 20, 20, 30)],
             1.0,
             true,
+            Transform::Normal,
         );
         let (copy, blend, _) = unscaled(p);
         let copy_d: Vec<Rect> = copy.iter().map(|p| p.1).collect();
@@ -385,6 +595,7 @@ mod tests {
                 &[r(0, 0, 40, 30)],
                 0.5,
                 has_alpha,
+                Transform::Normal,
             );
             let (copy, blend, alpha) = unscaled(p);
             assert!(copy.is_empty());
@@ -401,6 +612,7 @@ mod tests {
                 copy_windows,
                 blend_windows,
                 alpha,
+                transform: Transform::Normal,
             } => (src, dst, copy_windows, blend_windows, alpha),
             p => panic!("expected Filtered, got {p:?}"),
         }
@@ -416,6 +628,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         let (src, dst, copy, blend, alpha) = filtered(p);
         assert_eq!(src, (2.5, 3.0, 10.0, 10.0));
@@ -432,6 +645,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         filtered(p);
     }
@@ -447,6 +661,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         let (copy, _, _) = unscaled(p);
         assert_eq!(copy, vec![(Rect::new(2, 4, 10, 10), Rect::new(0, 0, 10, 10))]);
@@ -462,6 +677,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         filtered(p);
         // Just past the 1e-3 tolerance on one axis.
@@ -473,6 +689,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         filtered(p);
     }
@@ -488,6 +705,7 @@ mod tests {
             &[],
             1.0,
             false,
+            Transform::Normal,
         );
         let (src, dst, copy, blend, alpha) = filtered(p);
         assert_eq!(src, (0.5, 0.25, 20.0, 20.0));
@@ -506,6 +724,7 @@ mod tests {
             &[r(10, 20, 20, 30)],
             1.0,
             true,
+            Transform::Normal,
         );
         let (_, d, copy, blend, _) = filtered(p);
         assert_eq!(d, Rect::new(10, 20, 40, 30));
@@ -530,6 +749,7 @@ mod tests {
             &[r(10, 20, 40, 30)],
             0.6,
             false,
+            Transform::Normal,
         );
         let (_, _, copy, blend, alpha) = filtered(p);
         assert!(copy.is_empty());
@@ -643,5 +863,429 @@ mod tests {
                 }
             }
         }
+    }
+
+    const ALL: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
+    #[test]
+    fn rect_inverse_undoes_the_rect_form() {
+        let area: Size<i32, Physical> = (37, 23).into();
+        let rects = [r(0, 0, 1, 1), r(3, 5, 7, 2), r(36, 22, 1, 1), r(10, 0, 27, 23)];
+        for t in ALL {
+            for &rr in &rects {
+                let fwd = t.transform_rect_in(rr, &area);
+                let back = rect_inverse(t).transform_rect_in(fwd, &t.transform_size(area));
+                assert_eq!(back, rr, "{t:?} {rr:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn output_rect_90_example() {
+        assert_eq!(
+            output_rect(r(0, 0, 10, 5), Transform::_90, (40, 64).into()),
+            r(59, 0, 5, 10)
+        );
+    }
+
+    #[test]
+    fn output_rect_covers_framebuffer() {
+        let mode: Size<i32, Physical> = (64, 40).into();
+        for t in ALL {
+            let logical = t.transform_size(mode);
+            assert_eq!(
+                output_rect(Rectangle::from_size(logical), t, logical),
+                r(0, 0, 64, 40),
+                "{t:?}"
+            );
+        }
+    }
+
+    /// `(src_transform.invert(), output_transform) => image transform`, copied verbatim from
+    /// `pixman/mod.rs` (`render_texture_from_to`).
+    const PIXMAN_TABLE: [(Transform, Transform, Transform); 64] = {
+        use Transform as T;
+        [
+            (T::Normal, T::Normal, T::Normal),
+            (T::Normal, T::_90, T::_90),
+            (T::Normal, T::_180, T::_180),
+            (T::Normal, T::_270, T::_270),
+            (T::Normal, T::Flipped, T::Flipped),
+            (T::Normal, T::Flipped90, T::Flipped90),
+            (T::Normal, T::Flipped180, T::Flipped180),
+            (T::Normal, T::Flipped270, T::Flipped270),
+            (T::_90, T::Normal, T::_270),
+            (T::_90, T::_90, T::Normal),
+            (T::_90, T::_180, T::_90),
+            (T::_90, T::_270, T::_180),
+            (T::_90, T::Flipped, T::Flipped90),
+            (T::_90, T::Flipped90, T::Flipped180),
+            (T::_90, T::Flipped180, T::Flipped270),
+            (T::_90, T::Flipped270, T::Flipped),
+            (T::_180, T::Normal, T::_180),
+            (T::_180, T::_90, T::_270),
+            (T::_180, T::_180, T::Normal),
+            (T::_180, T::_270, T::_90),
+            (T::_180, T::Flipped, T::Flipped180),
+            (T::_180, T::Flipped90, T::Flipped270),
+            (T::_180, T::Flipped180, T::Flipped),
+            (T::_180, T::Flipped270, T::Flipped90),
+            (T::_270, T::Normal, T::_90),
+            (T::_270, T::_90, T::_180),
+            (T::_270, T::_180, T::_270),
+            (T::_270, T::_270, T::Normal),
+            (T::_270, T::Flipped, T::Flipped270),
+            (T::_270, T::Flipped90, T::Flipped),
+            (T::_270, T::Flipped180, T::Flipped90),
+            (T::_270, T::Flipped270, T::Flipped180),
+            (T::Flipped, T::Normal, T::Flipped),
+            (T::Flipped, T::_90, T::Flipped90),
+            (T::Flipped, T::_180, T::Flipped180),
+            (T::Flipped, T::_270, T::Flipped270),
+            (T::Flipped, T::Flipped, T::Normal),
+            (T::Flipped, T::Flipped90, T::_90),
+            (T::Flipped, T::Flipped180, T::_180),
+            (T::Flipped, T::Flipped270, T::_270),
+            (T::Flipped90, T::Normal, T::Flipped90),
+            (T::Flipped90, T::_90, T::Flipped180),
+            (T::Flipped90, T::_180, T::Flipped270),
+            (T::Flipped90, T::_270, T::Flipped),
+            (T::Flipped90, T::Flipped, T::_270),
+            (T::Flipped90, T::Flipped90, T::Normal),
+            (T::Flipped90, T::Flipped180, T::_90),
+            (T::Flipped90, T::Flipped270, T::_180),
+            (T::Flipped180, T::Normal, T::Flipped180),
+            (T::Flipped180, T::_90, T::Flipped270),
+            (T::Flipped180, T::_180, T::Flipped),
+            (T::Flipped180, T::_270, T::Flipped90),
+            (T::Flipped180, T::Flipped, T::_180),
+            (T::Flipped180, T::Flipped90, T::_270),
+            (T::Flipped180, T::Flipped180, T::Normal),
+            (T::Flipped180, T::Flipped270, T::_90),
+            (T::Flipped270, T::Normal, T::Flipped270),
+            (T::Flipped270, T::_90, T::Flipped),
+            (T::Flipped270, T::_180, T::Flipped90),
+            (T::Flipped270, T::_270, T::Flipped180),
+            (T::Flipped270, T::Flipped, T::_90),
+            (T::Flipped270, T::Flipped90, T::_180),
+            (T::Flipped270, T::Flipped180, T::_270),
+            (T::Flipped270, T::Flipped270, T::Normal),
+        ]
+    };
+
+    #[test]
+    fn effective_transform_matches_pixman_table() {
+        let mut seen = std::collections::HashSet::new();
+        for (inv_src, out, want) in PIXMAN_TABLE {
+            assert!(seen.insert((inv_src as u32, out as u32)), "duplicate key");
+            // The table is keyed by the inverted buffer transform; invert() is an involution.
+            assert_eq!(
+                effective_transform(inv_src.invert(), out),
+                want,
+                "{inv_src:?} {out:?}"
+            );
+        }
+        assert_eq!(seen.len(), 64);
+    }
+
+    #[test]
+    fn effective_transform_identity_cases() {
+        for t in ALL {
+            assert_eq!(effective_transform(Transform::Normal, t), t, "{t:?}");
+            // Buffer transform alone: a pure buffer transform, the same rotation with the flip
+            // kept (Pixman inverts with the point form, then draws with the rect form, so
+            // Flipped90 and Flipped270 swap).
+            let e = effective_transform(t, Transform::Normal);
+            assert_eq!(e, rect_inverse(t.invert()), "{t:?}");
+            assert_eq!(e.flipped(), t.flipped(), "{t:?}");
+            assert_eq!(e.degrees() % 180, t.degrees() % 180, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn pixel_mapping_is_rect_form() {
+        let t = Transform::Flipped90;
+        let dst = Rect::new(0, 0, 3, 4);
+        // The src the dst shows is 4x3.
+        assert_eq!(
+            rect_inverse(t).transform_size(Size::<i32, Physical>::from((3, 4))),
+            (4, 3).into()
+        );
+        assert_eq!(pre_image(Rect::new(0, 0, 1, 1), dst, t), Rect::new(3, 2, 1, 1));
+        // The point form disagrees for this transform.
+        let p = t
+            .invert()
+            .transform_point_in(crate::utils::Point::<i32, Physical>::from((0, 0)), &(4, 3).into());
+        assert_ne!((p.x, p.y), (3, 2));
+    }
+
+    #[test]
+    fn pre_image_inverts_blit_mapping() {
+        // Every 1x1 window's pre-image, pushed through the blit mapping, lands back on it.
+        let dst = Rect::new(7, 9, 5, 3);
+        for t in ALL {
+            let src_size = rect_inverse(t).transform_size(Size::<i32, Physical>::from((dst.w, dst.h)));
+            for y in 0..dst.h {
+                for x in 0..dst.w {
+                    let w = Rect::new(dst.x + x, dst.y + y, 1, 1);
+                    let p = pre_image(w, dst, t);
+                    assert!(p.x >= 0 && p.y >= 0 && p.x < src_size.w && p.y < src_size.h);
+                    let back = t.transform_rect_in(r(p.x, p.y, 1, 1), &src_size);
+                    assert_eq!((back.loc.x + dst.x, back.loc.y + dst.y), (w.x, w.y), "{t:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unscaled_rotated_pairs() {
+        let p = plan_texture_draw(
+            srcf(0.0, 0.0, 20.0, 10.0),
+            tex(20, 10),
+            r(100, 50, 10, 20),
+            &[r(100, 65, 10, 5)],
+            &[],
+            1.0,
+            false,
+            Transform::_90,
+        );
+        match p {
+            DrawPlan::Unscaled {
+                copy,
+                blend,
+                alpha,
+                transform,
+            } => {
+                assert_eq!(transform, Transform::_90);
+                assert_eq!(alpha, 255);
+                assert!(blend.is_empty());
+                assert_eq!(copy, vec![(Rect::new(15, 0, 5, 10), Rect::new(100, 65, 10, 5))]);
+            }
+            p => panic!("expected Unscaled, got {p:?}"),
+        }
+        // A 10x20 source onto a 10x20 dst under _90 is not 1:1.
+        let p = plan_texture_draw(
+            srcf(0.0, 0.0, 10.0, 20.0),
+            tex(20, 20),
+            r(100, 50, 10, 20),
+            &[r(100, 50, 10, 20)],
+            &[],
+            1.0,
+            false,
+            Transform::_90,
+        );
+        assert!(matches!(p, DrawPlan::Filtered { .. }), "{p:?}");
+    }
+
+    #[test]
+    fn scaled_rotated_is_filtered_with_transform() {
+        let p = plan_texture_draw(
+            srcf(0.0, 0.0, 20.0, 10.0),
+            tex(20, 10),
+            r(0, 0, 20, 40),
+            &[r(0, 0, 20, 40)],
+            &[],
+            1.0,
+            false,
+            Transform::_270,
+        );
+        match p {
+            DrawPlan::Filtered {
+                src,
+                dst,
+                copy_windows,
+                transform,
+                ..
+            } => {
+                assert_eq!(transform, Transform::_270);
+                assert_eq!(src, (0.0, 0.0, 20.0, 10.0));
+                assert_eq!(dst, Rect::new(0, 0, 20, 40));
+                assert_eq!(copy_windows, vec![Rect::new(0, 0, 20, 40)]);
+            }
+            p => panic!("expected Filtered, got {p:?}"),
+        }
+    }
+
+    #[test]
+    fn trim_to_texture_left_overhang() {
+        assert_eq!(
+            trim_to_texture((-10.0, 0.0, 100.0, 50.0), 200, 100, tex(100, 50)),
+            Some(((0.0, 0.0, 90.0, 50.0), Rect::new(20, 0, 180, 100)))
+        );
+    }
+
+    #[test]
+    fn trim_to_texture_inside_is_identity() {
+        for (src, dw, dh) in [
+            ((0.0, 0.0, 100.0, 50.0), 200, 100),
+            ((2.5, 3.25, 40.0, 20.0), 17, 9),
+            ((0.0, 0.0, 100.0, 50.0), 3, 2),
+        ] {
+            assert_eq!(
+                trim_to_texture(src, dw, dh, tex(100, 50)),
+                Some((src, Rect::new(0, 0, dw, dh))),
+                "{src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trim_to_texture_keeps_far_edge_pixels_on_the_texture() {
+        // phase-3 device case `filter_fade_blend_matches_model`: the src overhangs the 301x201
+        // texture by 0.5 / 0.25 px (the last y sample centre, 201.14, is past the edge). Every
+        // destination pixel starts on the texture, so nothing is trimmed: the last row and column
+        // draw edge-clamped, as in phase 3.
+        let src = (1.5, 2.25, 300.0, 200.0);
+        assert_eq!(
+            trim_to_texture(src, 135, 90, tex(301, 201)),
+            Some((src, Rect::new(0, 0, 135, 90)))
+        );
+        // A destination pixel wholly past the edge goes (step 2: pixel 50 covers 100..102).
+        assert_eq!(
+            trim_to_texture((0.0, 0.0, 102.0, 50.0), 51, 50, tex(100, 50)),
+            Some(((0.0, 0.0, 100.0, 50.0), Rect::new(0, 0, 50, 50)))
+        );
+        // Near side: a pixel straddling 0 goes, so the origin stays >= 0 (step 2: -0.5..1.5).
+        assert_eq!(
+            trim_to_texture((-0.5, 0.0, 20.0, 50.0), 10, 50, tex(100, 50)),
+            Some(((1.5, 0.0, 18.0, 50.0), Rect::new(1, 0, 9, 50)))
+        );
+    }
+
+    #[test]
+    fn trim_to_texture_fully_outside_is_none() {
+        assert_eq!(
+            trim_to_texture((-60.0, 0.0, 50.0, 50.0), 100, 100, tex(100, 50)),
+            None
+        );
+        assert_eq!(
+            trim_to_texture((0.0, 60.0, 100.0, 20.0), 100, 100, tex(100, 50)),
+            None
+        );
+        assert_eq!(
+            trim_to_texture((100.0, 0.0, 10.0, 50.0), 20, 20, tex(100, 50)),
+            None
+        );
+    }
+
+    #[test]
+    fn trim_to_texture_keeps_the_sampling() {
+        // The kept destination pixels sample exactly where they did before the trim.
+        let (src, dw, dh) = ((-7.3, 41.1, 60.0, 15.0), 23, 37);
+        let ((x, y, w, h), sub) = trim_to_texture(src, dw, dh, tex(100, 50)).unwrap();
+        let step = (src.2 / dw as f64, src.3 / dh as f64);
+        assert!((w / sub.w as f64 - step.0).abs() < 1e-9 && (h / sub.h as f64 - step.1).abs() < 1e-9);
+        assert!((x - (src.0 + sub.x as f64 * step.0)).abs() < 1e-9);
+        assert!((y - (src.1 + sub.y as f64 * step.1)).abs() < 1e-9);
+        assert!(x >= 0.0 && y >= 0.0);
+        // The last kept pixels start inside the texture.
+        assert!(x + w - step.0 < 100.0 && y + h - step.1 < 50.0);
+    }
+
+    #[test]
+    fn filtered_trims_dst_and_windows() {
+        // Left half of the source hangs off the texture: the left half of dst is not drawn.
+        let p = plan_texture_draw(
+            srcf(-50.0, 0.0, 100.0, 50.0),
+            tex(100, 50),
+            r(10, 10, 200, 100),
+            &[r(0, 0, 300, 300)],
+            &[],
+            1.0,
+            false,
+            Transform::Normal,
+        );
+        let (src, dst, copy, _, _) = filtered(p);
+        assert_eq!(src, (0.0, 0.0, 50.0, 50.0));
+        assert_eq!(dst, Rect::new(110, 10, 100, 100));
+        assert_eq!(copy, vec![Rect::new(110, 10, 100, 100)]);
+        // Damage only on the trimmed part: nothing.
+        let p = plan_texture_draw(
+            srcf(-50.0, 0.0, 100.0, 50.0),
+            tex(100, 50),
+            r(10, 10, 200, 100),
+            &[r(10, 10, 50, 50)],
+            &[],
+            1.0,
+            false,
+            Transform::Normal,
+        );
+        assert_eq!(p, DrawPlan::Nothing);
+    }
+
+    #[test]
+    fn filtered_trim_maps_back_through_the_transform() {
+        // Under _90 the source's left (off-texture) half shows on the top half of dst.
+        let p = plan_texture_draw(
+            srcf(-50.0, 0.0, 100.0, 50.0),
+            tex(100, 50),
+            r(0, 0, 100, 200),
+            &[r(0, 0, 100, 200)],
+            &[],
+            1.0,
+            false,
+            Transform::_90,
+        );
+        match p {
+            DrawPlan::Filtered {
+                src,
+                dst,
+                copy_windows,
+                transform,
+                ..
+            } => {
+                assert_eq!(transform, Transform::_90);
+                assert_eq!(src, (0.0, 0.0, 50.0, 50.0));
+                assert_eq!(dst, Rect::new(0, 100, 100, 100));
+                assert_eq!(copy_windows, vec![Rect::new(0, 100, 100, 100)]);
+            }
+            p => panic!("expected Filtered, got {p:?}"),
+        }
+    }
+
+    #[test]
+    fn filtered_origin_never_negative() {
+        let tx = tex(100, 50);
+        let mut n = 0;
+        for t in [Transform::Normal, Transform::_90, Transform::Flipped270] {
+            for x in (-50..=150).step_by(7) {
+                for y in (-50..=100).step_by(9) {
+                    for (w, h) in [(13.5, 7.25), (100.0, 50.0), (61.0, 3.0), (0.75, 40.0)] {
+                        for (dw, dh) in [(23, 37), (200, 9), (5, 120)] {
+                            let src = srcf(x as f64 + 0.3, y as f64 - 0.6, w, h);
+                            let p = plan_texture_draw(
+                                src,
+                                tx,
+                                r(-5, 3, dw, dh),
+                                &[r(-100, -100, 400, 400)],
+                                &[],
+                                1.0,
+                                false,
+                                t,
+                            );
+                            if let DrawPlan::Filtered { src: s, dst: d, .. } = p {
+                                n += 1;
+                                assert!(s.0 >= 0.0 && s.1 >= 0.0, "{src:?} {dw}x{dh} {t:?}: {s:?}");
+                                // The last kept pixels start inside the texture.
+                                let pre =
+                                    rect_inverse(t).transform_size(Size::<i32, Physical>::from((d.w, d.h)));
+                                assert!(s.0 + s.2 - s.2 / (pre.w as f64) < 100.0);
+                                assert!(s.1 + s.3 - s.3 / (pre.h as f64) < 50.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n > 1000, "only {n} filtered plans");
     }
 }

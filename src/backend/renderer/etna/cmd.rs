@@ -78,7 +78,7 @@ impl Rect {
     }
 
     /// The overlap of two rectangles, `None` if it is empty.
-    fn intersect(&self, o: &Rect) -> Option<Rect> {
+    pub(crate) fn intersect(&self, o: &Rect) -> Option<Rect> {
         let x = self.x.max(o.x);
         let y = self.y.max(o.y);
         let x2 = (self.x.saturating_add(self.w)).min(o.x.saturating_add(o.w));
