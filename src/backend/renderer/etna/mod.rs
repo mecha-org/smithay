@@ -53,7 +53,7 @@ pub use fence::SyncFileFence;
 
 use cmd::{Blend, CmdBuf, Rect, Tiling};
 use device::{Bo, Device, STREAM_WORDS};
-use geom::{DrawPlan, detile_region, plan_texture_draw};
+use geom::{DrawPlan, detile_region, filter_chain, plan_texture_draw};
 use scratch::ScratchPool;
 use surface::{MEM_STRIDE_ALIGN, PixFormat, Surface, check_size, validate_dmabuf};
 
@@ -344,7 +344,30 @@ impl Frame for EtnaFrame<'_, '_> {
                 blend_windows,
                 alpha,
             } => {
-                let (source, src, bounds) = self.filter_source(&surface, src)?;
+                let Some(chain) = filter_chain(src.2, src.3, dst_rect.w, dst_rect.h) else {
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        warn!(
+                            ?src,
+                            ?dst_rect,
+                            "etna: scale outside the filter's measured range and not chainable, skipping the draw"
+                        );
+                    }
+                    return Ok(());
+                };
+                let (mut source, mut src, mut bounds) = self.filter_source(&surface, src)?;
+                // Scales beyond one pass's measured range go through intermediate scratch
+                // surfaces, each pass in range, each drawn whole.
+                for (w, h) in chain {
+                    let renderer = &mut *self.renderer;
+                    let next = renderer.scratch.acquire(&renderer.device, w as u32, h as u32)?;
+                    let whole = Rect::new(0, 0, w, h);
+                    let to = next.desc(&mut self.cmd);
+                    let from = source.desc(&mut self.cmd);
+                    self.cmd
+                        .filter(&to, &from, Blend::Copy, src, whole, bounds, &[whole]);
+                    (source, src, bounds) = (next, (0.0, 0.0, w as f64, h as f64), whole);
+                }
                 let target = self.target.desc(&mut self.cmd);
                 let from = source.desc(&mut self.cmd);
                 if !copy_windows.is_empty() {

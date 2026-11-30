@@ -905,6 +905,97 @@ mod filtered {
         scaled_full(&mut r, &premul_pattern(51, 37), 4.0, "premultiplied");
     }
 
+    // Scale probes beyond 0.25–4× (fix round 1): one test per scale so a hang is attributable.
+    // Sizes keep both axes inside the one-pass guard (0.02–16×), so each is a single VR pass.
+    #[test]
+    fn probe_scale_down_015() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        scaled_full(&mut r, &checks(333, 211), 0.15, "opaque");
+        scaled_full(&mut r, &premul_pattern(333, 211), 0.15, "premultiplied");
+    }
+
+    #[test]
+    fn probe_scale_down_010() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        scaled_full(&mut r, &checks(333, 211), 0.1, "opaque");
+        scaled_full(&mut r, &premul_pattern(333, 211), 0.1, "premultiplied");
+    }
+
+    #[test]
+    fn probe_scale_down_005() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        scaled_full(&mut r, &checks(667, 421), 0.05, "opaque");
+        scaled_full(&mut r, &premul_pattern(667, 421), 0.05, "premultiplied");
+    }
+
+    #[test]
+    fn probe_scale_down_002() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        scaled_full(&mut r, &checks(1000, 600), 0.02, "opaque");
+        scaled_full(&mut r, &premul_pattern(1000, 600), 0.02, "premultiplied");
+    }
+
+    #[test]
+    fn probe_scale_up_8x() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        scaled_full(&mut r, &checks(41, 29), 8.0, "opaque");
+        scaled_full(&mut r, &premul_pattern(41, 29), 8.0, "premultiplied");
+    }
+
+    #[test]
+    fn probe_scale_up_16x() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        scaled_full(&mut r, &checks(21, 15), 16.0, "opaque");
+        scaled_full(&mut r, &premul_pattern(21, 15), 16.0, "premultiplied");
+    }
+
+    /// Scales beyond the one-pass guard (0.02–16×) run as chained in-range passes through
+    /// scratch surfaces: the model is the same chain of `ref_scale_bilinear_hw` passes, within
+    /// ±3 per pass.
+    #[test]
+    fn filter_chained_beyond_guard() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let bg = gradient(TW, TH);
+        // (source, final size, the intermediate size the chain must use)
+        let cases = [
+            (checks(999, 611), (10, 6), (125, 77)),         // 0.01
+            (premul_pattern(999, 611), (10, 6), (125, 77)), // 0.01, translucent
+            (checks(11, 7), (352, 224), (88, 56)),          // 32x
+            (premul_pattern(11, 7), (352, 224), (88, 56)),  // 32x, translucent
+            (checks(999, 61), (10, 61), (125, 61)),         // x 0.01, y 1:1
+        ];
+        for (img, (dw, dh), (iw, ih)) in cases {
+            let tex = mem_texture(&mut r, &img, Fourcc::Argb8888);
+            let src = (0.0, 0.0, img.w as f64, img.h as f64);
+            let dst = (7, 5, dw, dh);
+            let mut t = target(&bg);
+            let got = draw_one(&mut r, &mut t, &tex, src, dst, &[rect(0, 0, dw, dh)], &[], 1.0);
+            let mid = ref_scale_bilinear_hw(&img, src, iw, ih);
+            let want = model(&bg, &mid, (0.0, 0.0, iw as f64, ih as f64), dst, Some(255));
+            assert_close(
+                &got,
+                &want,
+                // Two hardware passes, each within ±3 of its model pass (measured: ≤4).
+                6,
+                &format!("{}x{} -> {iw}x{ih} -> {dw}x{dh}", img.w, img.h),
+            );
+        }
+    }
+
     #[test]
     fn filter_subpixel_crop_1to1() {
         let Some(mut r) = etna_util::renderer() else {

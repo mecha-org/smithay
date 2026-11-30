@@ -147,6 +147,67 @@ pub(crate) fn detile_region(src: (f64, f64, f64, f64), tex_size: Size<i32, Buffe
     Rect::new(x, y, w, h)
 }
 
+/// Smallest per-axis scale (destination / source) the filter blit runs in one pass: the
+/// smallest measured on the GC520L (no hang, model match within ±3).
+pub(crate) const MIN_FILTER_SCALE: f64 = 0.02;
+/// Largest per-axis scale the filter blit runs in one pass, likewise measured.
+pub(crate) const MAX_FILTER_SCALE: f64 = 16.0;
+/// Per-pass scale of the intermediate passes of a chained downscale.
+const CHAIN_DOWN: f64 = 0.125;
+/// Per-pass scale of the intermediate passes of a chained upscale.
+const CHAIN_UP: f64 = 8.0;
+/// Largest intermediate surface of a chain, in pixels (64 MiB at 4 bytes).
+const MAX_CHAIN_PIXELS: i64 = 4096 * 4096;
+/// Most intermediate passes of a chain (8192 px down to 1 takes 5).
+const MAX_CHAIN_PASSES: usize = 8;
+
+/// Whether scaling `src_len` source pixels onto `dst_len` is a scale one filter pass may run.
+pub(crate) fn scale_in_range(src_len: f64, dst_len: i32) -> bool {
+    let s = dst_len as f64 / src_len;
+    (MIN_FILTER_SCALE..=MAX_FILTER_SCALE).contains(&s)
+}
+
+/// Intermediate lengths that take one axis from `src_len` to `dst_len` in passes that are all
+/// in range: none when the scale is in range already, `None` when no such chain exists (a
+/// source under 1/16 px, or too many passes).
+fn chain_axis(src_len: f64, dst_len: i32) -> Option<Vec<i32>> {
+    let mut out = Vec::new();
+    let mut cur = src_len;
+    while !scale_in_range(cur, dst_len) {
+        if out.len() == MAX_CHAIN_PASSES {
+            return None;
+        }
+        let next = if (dst_len as f64) < cur {
+            (cur * CHAIN_DOWN).ceil()
+        } else {
+            (cur * CHAIN_UP).floor().max(1.0)
+        };
+        if !scale_in_range(cur, next as i32) {
+            return None;
+        }
+        out.push(next as i32);
+        cur = next;
+    }
+    Some(out)
+}
+
+/// The intermediate surface sizes of a filter blit of a `src_w`×`src_h` source onto
+/// `dst_w`×`dst_h`, so that every pass scales each axis within
+/// [`MIN_FILTER_SCALE`]..=[`MAX_FILTER_SCALE`]. Empty for a single pass. An axis that needs
+/// fewer passes reaches its destination size early and is copied 1:1 after that. `None` when
+/// no chain within range and [`MAX_CHAIN_PIXELS`] exists: the draw must be skipped.
+pub(crate) fn filter_chain(src_w: f64, src_h: f64, dst_w: i32, dst_h: i32) -> Option<Vec<(i32, i32)>> {
+    let xs = chain_axis(src_w, dst_w)?;
+    let ys = chain_axis(src_h, dst_h)?;
+    let n = xs.len().max(ys.len());
+    let at = |v: &[i32], i: usize, dst: i32| v.get(i).copied().unwrap_or(dst);
+    let sizes: Vec<(i32, i32)> = (0..n).map(|i| (at(&xs, i, dst_w), at(&ys, i, dst_h))).collect();
+    if sizes.iter().any(|&(w, h)| w as i64 * h as i64 > MAX_CHAIN_PIXELS) {
+        return None;
+    }
+    Some(sizes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +506,62 @@ mod tests {
             detile_region((-50.0, 70.0, 10.0, 10.0), tex(64, 64)),
             Rect::new(0, 63, 1, 1)
         );
+    }
+
+    #[test]
+    fn filter_scale_guard_is_the_measured_range() {
+        assert!(scale_in_range(100.0, 2)); // 0.02
+        assert!(!scale_in_range(100.0, 1)); // 0.01
+        assert!(scale_in_range(10.0, 160)); // 16
+        assert!(!scale_in_range(10.0, 161));
+        assert!(scale_in_range(333.0, 333));
+        assert_eq!(filter_chain(333.0, 211.0, 7, 5), Some(vec![]));
+        assert_eq!(filter_chain(21.0, 15.0, 336, 240), Some(vec![]));
+    }
+
+    #[test]
+    fn filter_chain_steps_within_range() {
+        // 0.01: one pass at 1/8, then the rest.
+        assert_eq!(filter_chain(999.0, 611.0, 10, 6), Some(vec![(125, 77)]));
+        // 8192 -> 1: four 1/8 passes, the last 16 -> 1 at 0.0625.
+        assert_eq!(
+            filter_chain(8192.0, 8192.0, 1, 1),
+            Some(vec![(1024, 1024), (128, 128), (16, 16)])
+        );
+        // 32x up: 8x first, then 4x.
+        assert_eq!(filter_chain(11.0, 7.0, 352, 224), Some(vec![(88, 56)]));
+        // One axis in range: it scales in the first pass and is copied 1:1 after.
+        assert_eq!(filter_chain(999.0, 61.0, 10, 61), Some(vec![(125, 61)]));
+        assert_eq!(
+            filter_chain(8192.0, 100.0, 1, 10),
+            Some(vec![(1024, 10), (128, 10), (16, 10)])
+        );
+        // Every pass of every chain is in range on both axes.
+        for (sw, sh, dw, dh) in [
+            (8192.0, 8192.0, 1, 1),
+            (3.5, 2.25, 4000, 3000),
+            (1.0, 1.0, 1080, 1240),
+            (0.0625, 1.0, 1, 1),
+            (1080.0, 1240.0, 3, 2),
+            (999.5, 611.25, 10, 6),
+        ] {
+            let chain = filter_chain(sw, sh, dw, dh).unwrap();
+            let mut cur = (sw, sh);
+            for &(w, h) in chain.iter().chain([(dw, dh)].iter()) {
+                assert!(
+                    scale_in_range(cur.0, w) && scale_in_range(cur.1, h),
+                    "{sw}x{sh} -> {dw}x{dh}: pass {cur:?} -> {w}x{h} out of range ({chain:?})"
+                );
+                cur = (w as f64, h as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn filter_chain_refuses_what_it_cannot_do_in_range() {
+        // Under 1/16 source pixel: even 1 px is more than 16x.
+        assert_eq!(filter_chain(0.05, 10.0, 1, 10), None);
+        // An upscale whose intermediate would exceed 4096x4096.
+        assert_eq!(filter_chain(1.0, 1.0, 100_000, 100_000), None);
     }
 }
