@@ -267,11 +267,6 @@ impl Surface {
         self.desc_tmpl.has_alpha
     }
 
-    /// `(DE_FORMAT_*, has_alpha)`: how this surface's pixels read as a source.
-    pub(crate) fn desc_format(&self) -> (u32, bool) {
-        (self.desc_tmpl.format, self.desc_tmpl.has_alpha)
-    }
-
     pub(crate) fn width(&self) -> u32 {
         self.width
     }

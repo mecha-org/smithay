@@ -181,6 +181,17 @@ fn absolute(
 }
 
 /// Warn, once per process, that a filtered draw outside what the 2D core can do was skipped.
+/// `(DE_FORMAT_*, has_alpha)` the 32-bit ARGB scratch reads as when it holds a texture with
+/// (or without) a meaningful alpha channel: its own layout, never the texture's format.
+fn scratch_source_format(has_alpha: bool) -> (u32, bool) {
+    let pix = if has_alpha {
+        PixFormat::Argb8888
+    } else {
+        PixFormat::Xrgb8888
+    };
+    (pix.de_format(), has_alpha)
+}
+
 fn warn_skipped_draw(src: (f64, f64, f64, f64), dst: Rect) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
@@ -288,7 +299,7 @@ impl EtnaFrame<'_, '_> {
         copy_windows: &[Rect],
         blend_windows: &[Rect],
         alpha: u8,
-        (format, has_alpha): (u32, bool),
+        has_alpha: bool,
     ) -> Result<(), EtnaError> {
         let pairs = |windows: &[Rect]| -> Vec<(Rect, Rect)> {
             windows.iter().map(|&w| (pre_image(w, dst, t), w)).collect()
@@ -319,7 +330,7 @@ impl EtnaFrame<'_, '_> {
         self.cmd.barrier();
         let target = self.target.desc(&mut self.cmd);
         let mut from = scratch.desc(&mut self.cmd);
-        (from.format, from.has_alpha) = (format, has_alpha);
+        (from.format, from.has_alpha) = scratch_source_format(has_alpha);
         if !copy.is_empty() {
             self.cmd.blit_transformed(&target, &from, Blend::Copy, t, &copy);
         }
@@ -518,7 +529,7 @@ impl Frame for EtnaFrame<'_, '_> {
                     &copy_windows,
                     &blend_windows,
                     alpha,
-                    surface.desc_format(),
+                    surface.has_alpha(),
                 ) {
                     Err(EtnaError::TooLarge) => warn_skipped_draw(src, dst_rect),
                     r => r?,
@@ -1194,6 +1205,18 @@ mod tests {
             SwapBuffersError::from(EtnaError::NoCore),
             SwapBuffersError::ContextLost(_)
         ));
+    }
+
+    #[test]
+    fn scratch_source_format_is_32_bit_argb_or_xrgb() {
+        assert_eq!(
+            scratch_source_format(true),
+            (super::regs::DE_FORMAT_A8R8G8B8, true)
+        );
+        assert_eq!(
+            scratch_source_format(false),
+            (super::regs::DE_FORMAT_X8R8G8B8, false)
+        );
     }
 
     #[test]
