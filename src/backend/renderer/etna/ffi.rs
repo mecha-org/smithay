@@ -2,7 +2,7 @@
 //!
 //! There is no link-time dependency: a machine without libdrm_etnaviv gets
 //! `EtnaError::Library` from [`lib()`] and the renderer is simply unavailable.
-#![allow(non_camel_case_types, dead_code)]
+#![allow(non_camel_case_types)]
 
 use std::{
     fmt,
@@ -53,7 +53,6 @@ pub(crate) const ETNA_PIPE_2D: c_int = 1;
 pub(crate) const ETNA_GPU_MODEL: c_int = 0x1;
 pub(crate) const ETNA_GPU_REVISION: c_int = 0x2;
 pub(crate) const ETNA_GPU_FEATURES_0: c_int = 0x3;
-pub(crate) const ETNA_GPU_FEATURES_6: c_int = 0x9;
 
 pub(crate) const DRM_ETNA_GEM_CACHE_WC: u32 = 0x0002_0000;
 pub(crate) const DRM_ETNA_PREP_READ: u32 = 0x01;
@@ -91,7 +90,6 @@ pub(crate) struct Lib {
         priv_: *mut c_void,
     ) -> *mut etna_cmd_stream,
     pub etna_cmd_stream_del: unsafe extern "C" fn(stream: *mut etna_cmd_stream),
-    pub etna_cmd_stream_flush: unsafe extern "C" fn(stream: *mut etna_cmd_stream),
     pub etna_cmd_stream_flush2:
         unsafe extern "C" fn(stream: *mut etna_cmd_stream, in_fence_fd: c_int, out_fence_fd: *mut c_int),
     pub etna_cmd_stream_reloc: unsafe extern "C" fn(stream: *mut etna_cmd_stream, r: *const etna_reloc),
@@ -136,7 +134,6 @@ pub(crate) fn load_lib(name: &str) -> Result<Lib, EtnaError> {
         etna_bo_cpu_fini: sym!(etna_bo_cpu_fini),
         etna_cmd_stream_new: sym!(etna_cmd_stream_new),
         etna_cmd_stream_del: sym!(etna_cmd_stream_del),
-        etna_cmd_stream_flush: sym!(etna_cmd_stream_flush),
         etna_cmd_stream_flush2: sym!(etna_cmd_stream_flush2),
         etna_cmd_stream_reloc: sym!(etna_cmd_stream_reloc),
         _lib: lib,
