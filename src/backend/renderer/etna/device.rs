@@ -253,12 +253,15 @@ impl Device {
             prev = Some(r.word);
         }
 
-        // SAFETY: stream is live and STREAM_WORDS long; offset is 0 after every flush.
-        let stream = unsafe { &mut *self.stream };
-        debug_assert_eq!(stream.offset, 0);
+        // libdrm reads and writes `*stream` inside the `etna_cmd_stream_*` calls, so no Rust
+        // reference to it may live across them: every access goes through the raw pointer.
+        let stream = self.stream;
+        // SAFETY: stream is live; offset is 0 after every flush.
+        debug_assert_eq!(unsafe { (*stream).offset }, 0);
         let mut relocs = cmd.relocs.iter().peekable();
         for (i, &w) in cmd.words.iter().enumerate() {
-            stream.offset = i as u32;
+            // SAFETY: stream is live; no reference to it is held.
+            unsafe { (*stream).offset = i as u32 };
             match relocs.next_if(|r| r.word == i) {
                 Some(r) => {
                     let reloc = ffi::etna_reloc {
@@ -268,17 +271,18 @@ impl Device {
                     };
                     // SAFETY: emits the placeholder word at `offset` and records the bo; the bo is kept
                     // alive by `cmd` for the duration of this call and by the kernel afterwards.
-                    unsafe { (lib.etna_cmd_stream_reloc)(self.stream, &reloc) };
+                    unsafe { (lib.etna_cmd_stream_reloc)(stream, &reloc) };
                 }
-                // SAFETY: i < STREAM_WORDS.
-                None => unsafe { *stream.buffer.add(i) = w },
+                // SAFETY: stream is live, its buffer STREAM_WORDS long, and i < STREAM_WORDS.
+                None => unsafe { *(*stream).buffer.add(i) = w },
             }
         }
-        stream.offset = cmd.words.len() as u32;
+        // SAFETY: stream is live; no reference to it is held.
+        unsafe { (*stream).offset = cmd.words.len() as u32 };
 
         let mut out: i32 = -1;
         // SAFETY: stream is live; out outlives the call.
-        unsafe { (lib.etna_cmd_stream_flush2)(self.stream, -1, &mut out) };
+        unsafe { (lib.etna_cmd_stream_flush2)(stream, -1, &mut out) };
         let Some(fd) = out_fence_fd(out) else {
             warn!(out, "etnaviv submit failed");
             return Err(EtnaError::Submit(out));
