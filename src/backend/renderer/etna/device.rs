@@ -165,8 +165,10 @@ pub fn find_2d_device() -> Result<Option<Core2d>, EtnaError> {
         }
         let found = probe_core(lib, dev);
         if let Ok(Some(p)) = &found {
+            // SAFETY: p.gpu came from probe_core and is not handed out; it is deleted once.
             unsafe { (lib.etna_gpu_del)(p.gpu) };
         }
+        // SAFETY: dev is live, every gpu made from it is deleted, and it is deleted once.
         unsafe { (lib.etna_device_del)(dev) };
         if let Some(p) = found? {
             return Ok(Some(Core2d {
@@ -484,6 +486,8 @@ mod tests {
     #[test]
     fn reserve_fd0_leaves_fd0_open() {
         reserve_fd0();
-        assert!(rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(0) }).is_ok());
+        // SAFETY: fd 0 is open after reserve_fd0 and is only probed, not used or closed.
+        let fd0 = unsafe { BorrowedFd::borrow_raw(0) };
+        assert!(rustix::io::fcntl_getfd(fd0).is_ok());
     }
 }
