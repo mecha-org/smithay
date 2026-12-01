@@ -1328,6 +1328,11 @@ mod tests {
             // Even a full op of the costliest kind fits one submit, so no range is over the limit.
             let ranges = c.split_ops(limit);
             assert!(ranges.iter().all(|r| r.len() <= limit), "{name}: {ranges:?}");
+            assert_eq!(ranges.first().map(|r| r.start), Some(0), "{name}");
+            assert!(
+                ranges.windows(2).all(|w| w[0].end == w[1].start),
+                "{name}: {ranges:?}"
+            );
             assert_eq!(ranges.last().map(|r| r.end), Some(c.len()), "{name}");
         }
     }
