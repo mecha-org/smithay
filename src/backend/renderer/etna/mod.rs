@@ -1,7 +1,11 @@
-//! Renderer for the Vivante 2D core (GC320/GC520L) through mainline etnaviv.
+//! Renderer for the Vivante 2D core through mainline etnaviv.
 //!
 //! libdrm_etnaviv is loaded at runtime; a system without it, or without an
 //! etnaviv node exposing a 2D-only core, simply cannot create an [`EtnaRenderer`].
+//!
+//! Validated on the GC520L (i.MX8MP, model 0x520, revision 0x5341) only; other 2D cores are
+//! untested. [`find_2d_device`] and [`EtnaRenderer::new`] accept any 2D-only core, so callers
+//! that want to restrict it can check [`Core2d::model`].
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -569,6 +573,10 @@ impl Drop for EtnaFrame<'_, '_> {
 }
 
 /// Renderer driving the etnaviv 2D core.
+///
+/// Scaled draws are always bilinear: `upscale_filter` and `downscale_filter`
+/// store the [`TextureFilter`] but `Nearest` has no effect. [`DebugFlags`] are stored and
+/// reported back but not implemented.
 #[derive(Debug)]
 pub struct EtnaRenderer {
     device: Device,
@@ -697,16 +705,19 @@ impl Renderer for EtnaRenderer {
         self.context_id.clone()
     }
 
+    /// Stored only: scaled draws are always bilinear.
     fn downscale_filter(&mut self, filter: TextureFilter) -> Result<(), EtnaError> {
         self.downscale_filter = filter;
         Ok(())
     }
 
+    /// Stored only: scaled draws are always bilinear.
     fn upscale_filter(&mut self, filter: TextureFilter) -> Result<(), EtnaError> {
         self.upscale_filter = filter;
         Ok(())
     }
 
+    /// Stored only: debug flags are not implemented.
     fn set_debug_flags(&mut self, flags: DebugFlags) {
         self.debug_flags = flags;
     }

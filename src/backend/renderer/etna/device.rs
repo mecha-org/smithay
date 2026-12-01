@@ -123,7 +123,7 @@ fn render_nodes() -> Vec<PathBuf> {
 /// An etnaviv render node with a 2D-only core, from [`find_2d_device`].
 #[derive(Debug)]
 pub struct Core2d {
-    /// The open render node, for [`Device::new`].
+    /// The open render node, for [`EtnaRenderer::new`](super::EtnaRenderer::new).
     pub fd: OwnedFd,
     /// The render node's path.
     pub path: PathBuf,
