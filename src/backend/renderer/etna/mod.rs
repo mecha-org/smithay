@@ -452,6 +452,8 @@ impl Frame for EtnaFrame<'_, '_> {
             alpha,
             surface.has_alpha(),
             e,
+            // YUV is readable only by the filter blit: never planned as a plain blit.
+            surface.is_yuv(),
         ) {
             DrawPlan::Nothing => {}
             DrawPlan::Unscaled {

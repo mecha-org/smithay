@@ -113,22 +113,21 @@ mod gbm {
     use super::{etna_util, skip};
 
     #[test]
-    fn import_dmabuf_rejects_nv12_without_submitting() {
+    fn import_dmabuf_rejects_p010_without_submitting() {
         let Some(mut r) = etna_util::renderer() else {
             return skip();
         };
-        // etnaviv's GBM may not allocate NV12; then describe an ARGB allocation as NV12.
-        let nv12 = etna_util::gbm_dmabuf(Fourcc::Nv12, 64, 64).unwrap_or_else(|_| {
-            let argb = etna_util::gbm_dmabuf(Fourcc::Argb8888, 64, 64).unwrap();
-            let fd = Arc::new(argb.handles().next().unwrap().try_clone_to_owned().unwrap());
-            let mut b = Dmabuf::builder((64, 64), Fourcc::Nv12, Modifier::Linear, DmabufFlags::empty());
-            b.add_plane(fd.clone(), 0, 64);
-            b.add_plane(fd, 64 * 64, 64);
-            b.build().unwrap()
-        });
+        // NV12 is importable since phase 5; P010 (10-bit) is not. Describe an ARGB allocation
+        // as P010.
+        let argb = etna_util::gbm_dmabuf(Fourcc::Argb8888, 64, 64).unwrap();
+        let fd = Arc::new(argb.handles().next().unwrap().try_clone_to_owned().unwrap());
+        let mut b = Dmabuf::builder((64, 64), Fourcc::P010, Modifier::Linear, DmabufFlags::empty());
+        b.add_plane(fd.clone(), 0, 128);
+        b.add_plane(fd, 128 * 64, 128);
+        let p010 = b.build().unwrap();
         assert!(matches!(
-            r.import_dmabuf(&nv12, None),
-            Err(EtnaError::UnsupportedFormat(Fourcc::Nv12))
+            r.import_dmabuf(&p010, None),
+            Err(EtnaError::UnsupportedFormat(Fourcc::P010))
         ));
         assert_eq!(test_support::dmabuf_cache_len(&r), 0);
     }
@@ -2250,7 +2249,7 @@ mod transforms {
     /// `ops` on a fresh LINEAR ARGB `mode` target of `r`, read back.
     fn scene<R>(r: &mut R, mode: (i32, i32), output: Transform, ops: &[SceneOp]) -> Img
     where
-        R: Renderer + smithay::backend::renderer::ImportMem + Bind<Dmabuf>,
+        R: Renderer + smithay::backend::renderer::ImportMem + ImportDma + Bind<Dmabuf>,
     {
         let mut t = etna_util::gbm_dmabuf(Fourcc::Argb8888, mode.0 as u32, mode.1 as u32).unwrap();
         etna_util::write_dmabuf(&t, &Img::filled(mode.0 as usize, mode.1 as usize, 0x0012_3456));
@@ -2648,5 +2647,480 @@ mod transforms {
                 assert_close(&got, &want, 0, &format!("{modifier:?} {src:?} vs LINEAR"));
             }
         }
+    }
+}
+
+// --- YUV textures (phase 5): always drawn through the filter blit -----------------------------
+
+#[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
+mod yuv {
+    use smithay::{
+        backend::{
+            allocator::{Fourcc, dmabuf::Dmabuf},
+            renderer::{Bind, ExportMem, ImportDma, ImportMem, Renderer, etna::EtnaError},
+        },
+        utils::{Physical, Rectangle, Size, Transform},
+    };
+
+    use super::{ALL_TRANSFORMS, etna_util, skip};
+    use etna_util::{Img, SceneOp, YuvLayout, assert_close, render_scene};
+
+    /// What the target holds before a draw (alpha 0, so an untouched pixel never passes for a
+    /// drawn one).
+    const SENTINEL: u32 = 0x0012_3456;
+    /// The default target size.
+    const MODE: (i32, i32) = (96, 64);
+
+    /// `ops` on a fresh LINEAR XRGB `mode` target (filled with [`SENTINEL`]) of `r` with output
+    /// transform `output`, read back.
+    fn run<R>(r: &mut R, mode: (i32, i32), output: Transform, ops: &[SceneOp]) -> Result<Img, R::Error>
+    where
+        R: Renderer + ImportMem + ImportDma + Bind<Dmabuf>,
+    {
+        let mut t = etna_util::gbm_dmabuf(Fourcc::Xrgb8888, mode.0 as u32, mode.1 as u32).unwrap();
+        etna_util::write_dmabuf(&t, &Img::filled(mode.0 as usize, mode.1 as usize, SENTINEL));
+        render_scene(r, &mut t, mode.into(), output, ops)?;
+        Ok(etna_util::read_dmabuf(&t))
+    }
+
+    #[track_caller]
+    fn scene<R>(r: &mut R, mode: (i32, i32), output: Transform, ops: &[SceneOp]) -> Img
+    where
+        R: Renderer + ImportMem + ImportDma + Bind<Dmabuf>,
+    {
+        run(r, mode, output, ops).unwrap_or_else(|e| panic!("render_scene: {e:?}"))
+    }
+
+    /// A draw of `src` of `d` onto `dst`, damaged and opaque everywhere.
+    fn draw(d: &Dmabuf, src: (f64, f64, f64, f64), dst: (i32, i32, i32, i32), alpha: f32) -> SceneOp {
+        SceneOp::Dmabuf {
+            dmabuf: d.clone(),
+            src,
+            dst,
+            damage: vec![(0, 0, dst.2, dst.3)],
+            opaque: vec![(0, 0, dst.2, dst.3)],
+            transform: Transform::Normal,
+            alpha,
+        }
+    }
+
+    fn whole(l: &YuvLayout) -> (f64, f64, f64, f64) {
+        (0.0, 0.0, l.w as f64, l.h as f64)
+    }
+
+    /// A YUV dmabuf of layout `l` holding the probe pattern with `seed`.
+    fn source(l: &YuvLayout, seed: u32) -> Dmabuf {
+        let d = etna_util::yuv_dmabuf(l).unwrap_or_else(|e| panic!("{l:?}: {e}"));
+        etna_util::write_yuv(&d, l, seed);
+        d
+    }
+
+    /// A `mode` image of [`SENTINEL`] with `img` at `at`.
+    fn on_sentinel(mode: (i32, i32), img: &Img, at: (i32, i32)) -> Img {
+        let mut out = Img::filled(mode.0 as usize, mode.1 as usize, SENTINEL);
+        out.blend_from(img, false, (0, 0, img.w as i32, img.h as i32), at, 255, false);
+        out
+    }
+
+    fn crop(img: &Img, (x, y, w, h): (i32, i32, i32, i32)) -> Img {
+        Img::new(w as usize, h as usize, |i, j| {
+            img.get(x as usize + i, y as usize + j)
+        })
+    }
+
+    fn logical(output: Transform, mode: (i32, i32)) -> (i32, i32) {
+        let s = output.transform_size(Size::<i32, Physical>::from(mode));
+        (s.w, s.h)
+    }
+
+    #[allow(clippy::disallowed_macros)] // the runner's output carries the numbers for the report
+    fn log(tag: &str, what: &str, msg: &str) {
+        eprintln!("{tag} {what}: {msg}");
+    }
+
+    /// Draw all of `l` (probe pattern, `seed`) 1:1 at `at` onto a `mode` target and check it
+    /// bit-exact (alpha 0xff included) against the CPU model, nothing written around it.
+    #[track_caller]
+    fn assert_1to1(
+        r: &mut smithay::backend::renderer::etna::EtnaRenderer,
+        l: &YuvLayout,
+        seed: u32,
+        mode: (i32, i32),
+        at: (i32, i32),
+    ) -> Img {
+        let d = source(l, seed);
+        let got = scene(
+            r,
+            mode,
+            Transform::Normal,
+            &[draw(&d, whole(l), (at.0, at.1, l.w as i32, l.h as i32), 1.0)],
+        );
+        let want = on_sentinel(mode, &etna_util::ref_yuv(l, seed), at);
+        assert_close(&got, &want, 0, &format!("{l:?}"));
+        got
+    }
+
+    /// Every accepted fourcc, 1:1: bit-exact to the CPU model. The pattern has U != V at every
+    /// chroma sample (asserted), so a YVU420 drawn with its U and V planes swapped would fail.
+    #[test]
+    fn yuv_1to1_bit_exact_all_formats() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let cases = [
+            (Fourcc::Nv12, 64, 48),
+            (Fourcc::Yuv420, 64, 48),
+            (Fourcc::Yvu420, 64, 48),
+            (Fourcc::Yuyv, 64, 48),
+            (Fourcc::Uyvy, 64, 48),
+            (Fourcc::Nv12, 41, 27),
+            (Fourcc::Yuv420, 41, 27),
+            (Fourcc::Yvu420, 41, 27),
+        ];
+        for (i, (f, w, h)) in cases.into_iter().enumerate() {
+            let l = YuvLayout::packed(f, w, h);
+            let seed = i as u32 + 1;
+            assert!(
+                etna_util::yuv_pattern(&l, seed).u_ne_v_everywhere(),
+                "{l:?}: U == V somewhere"
+            );
+            assert_1to1(&mut r, &l, seed, MODE, (16, 8));
+        }
+    }
+
+    /// NV12 strides and UV offset aligned to 8 but not 16; YUV420 (Y stride 648, 8 but not 16)
+    /// chroma strides aligned to 4 or 16 but not 32: each bit-exact. The 4-aligned NV12 cases
+    /// (Y stride 68, UV offset 68·48 + 4) drew wrong on the device, so the import refuses them
+    /// (pinned on the host by `yuv_planar_alignment_measured_on_device`).
+    #[test]
+    fn yuv_layouts() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let nv12 = |strides: [u32; 3], offsets: [u32; 3]| YuvLayout {
+            fourcc: Fourcc::Nv12,
+            w: 64,
+            h: 48,
+            strides,
+            offsets,
+            separate_bos: false,
+        };
+        let yuv420 = |cs: u32| YuvLayout {
+            fourcc: Fourcc::Yuv420,
+            w: 648,
+            h: 16,
+            strides: [648, cs, cs],
+            offsets: [0, 648 * 16, 648 * 16 + cs * 8],
+            separate_bos: false,
+        };
+        for l in [
+            nv12([68, 68, 0], [0, 68 * 48, 0]),
+            nv12([68, 68, 0], [0, 68 * 48 + 4, 0]),
+        ] {
+            let d = etna_util::yuv_dmabuf(&l).unwrap();
+            let res = r.import_dmabuf(&d, None);
+            assert!(
+                matches!(res, Err(EtnaError::BadLayout(_))),
+                "{l:?}: {:?}",
+                res.err()
+            );
+        }
+        let cases = [
+            (
+                "NV12 Y stride 72",
+                nv12([72, 72, 0], [0, 72 * 48, 0]),
+                (16, 8),
+                MODE,
+            ),
+            (
+                "NV12 UV offset 72*48+8",
+                nv12([72, 72, 0], [0, 72 * 48 + 8, 0]),
+                (16, 8),
+                MODE,
+            ),
+            ("YUV420 chroma stride 324", yuv420(324), (0, 0), (648, 16)),
+            ("YUV420 chroma stride 336", yuv420(336), (0, 0), (648, 16)),
+        ];
+        for (what, l, at, mode) in cases {
+            log(
+                "YUVLAYOUT",
+                what,
+                &format!("strides {:?} offsets {:?}", l.strides, l.offsets),
+            );
+            assert_1to1(&mut r, &l, 3, mode, at);
+        }
+    }
+
+    /// The Hantro decoder's NV12: rows padded to 1088 bytes, the UV plane after 1248 (16-row
+    /// padded) rows, one fd. Drawn 1:1 into a 1080x1240 target: bit-exact.
+    #[test]
+    fn yuv_layouts_hantro_like() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let l = YuvLayout {
+            fourcc: Fourcc::Nv12,
+            w: 1080,
+            h: 1240,
+            strides: [1088, 1088, 0],
+            offsets: [0, 1088 * 1248, 0],
+            separate_bos: false,
+        };
+        assert_1to1(&mut r, &l, 5, (1080, 1240), (0, 0));
+    }
+
+    /// NV12 with Y and UV in two GBM buffers: bit-exact to the same image in one buffer.
+    #[test]
+    fn yuv_planes_in_separate_bos() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let one = YuvLayout::packed(Fourcc::Nv12, 64, 48);
+        let two = YuvLayout {
+            offsets: [0, 0, 0],
+            separate_bos: true,
+            ..one
+        };
+        let a = assert_1to1(&mut r, &one, 7, MODE, (16, 8));
+        let b = assert_1to1(&mut r, &two, 7, MODE, (16, 8));
+        assert_close(&b, &a, 0, "two BOs vs one");
+    }
+
+    /// NV12 3840 wide (above phase 0's 2400), 1:1 into a 3840x32 target: bit-exact.
+    #[test]
+    fn yuv_wide_source() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let l = YuvLayout::packed(Fourcc::Nv12, 3840, 32);
+        assert_1to1(&mut r, &l, 9, (3840, 32), (0, 0));
+    }
+
+    /// NV12 and YUV420 128x96 at 0.5x and 1.5x (onto a 200x150 target): within 3 of the
+    /// filter's scale model applied to the CPU-converted image.
+    #[test]
+    fn yuv_scaled_matches_model() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mode = (200, 150);
+        for f in [Fourcc::Nv12, Fourcc::Yuv420] {
+            let l = YuvLayout::packed(f, 128, 96);
+            let d = source(&l, 11);
+            let img = etna_util::ref_yuv(&l, 11);
+            for (dw, dh) in [(64, 48), (192, 144)] {
+                let got = scene(
+                    &mut r,
+                    mode,
+                    Transform::Normal,
+                    &[draw(&d, whole(&l), (4, 3, dw, dh), 1.0)],
+                );
+                let scaled = etna_util::ref_scale_bilinear_hw(&img, whole(&l), dw, dh);
+                assert_close(
+                    &got,
+                    &on_sentinel(mode, &scaled, (4, 3)),
+                    3,
+                    &format!("{f:?} {dw}x{dh}"),
+                );
+            }
+        }
+    }
+
+    /// NV12 37x23 (odd, non-square) 1:1 under all 8 transforms: bit-exact to the CPU-transformed
+    /// model. A 0.5x draw under _90: bit-exact to the Normal draw rotated on the CPU.
+    #[test]
+    fn yuv_transformed() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let l = YuvLayout::packed(Fourcc::Nv12, 37, 23);
+        let d = source(&l, 13);
+        let img = etna_util::ref_yuv(&l, 13);
+        let dst = (2, 3, 37, 23);
+        for e in ALL_TRANSFORMS {
+            let got = scene(&mut r, MODE, e, &[draw(&d, whole(&l), dst, 1.0)]);
+            let area = etna_util::transform_rect(e, dst, logical(e, MODE));
+            let want = on_sentinel(MODE, &etna_util::ref_transform(&img, e), (area.0, area.1));
+            assert_close(&got, &want, 0, &format!("{e:?}"));
+        }
+        let (src, dst) = ((0.0, 0.0, 36.0, 22.0), (2, 3, 18, 11));
+        let normal = scene(&mut r, MODE, Transform::Normal, &[draw(&d, src, dst, 1.0)]);
+        let rotated = etna_util::ref_transform(&crop(&normal, dst), Transform::_90);
+        let got = scene(&mut r, MODE, Transform::_90, &[draw(&d, src, dst, 1.0)]);
+        let area = etna_util::transform_rect(Transform::_90, dst, logical(Transform::_90, MODE));
+        assert_close(
+            &got,
+            &on_sentinel(MODE, &rotated, (area.0, area.1)),
+            0,
+            "0.5x _90",
+        );
+    }
+
+    /// NV12 faded (alpha 0.6) over an opaque background: within 2 of the CPU OVER of the
+    /// CPU-converted image (1:1), within 3 when also scaled 1.5x.
+    #[test]
+    fn yuv_fade_matches_model() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        const BG: u32 = 0xff33_6699;
+        let bg = SceneOp::Clear {
+            argb: BG,
+            rects: vec![(0, 0, MODE.0, MODE.1)],
+        };
+        let fade = |img: &Img, at: (i32, i32)| {
+            let mut want = Img::filled(MODE.0 as usize, MODE.1 as usize, BG);
+            etna_util::ref_over_premul_alpha(&mut want, img, at, 153);
+            want
+        };
+        let l = YuvLayout::packed(Fourcc::Nv12, 64, 48);
+        let d = source(&l, 15);
+        let got = scene(
+            &mut r,
+            MODE,
+            Transform::Normal,
+            &[bg.clone(), draw(&d, whole(&l), (16, 8, 64, 48), 0.6)],
+        );
+        assert_close(
+            &got,
+            &fade(&etna_util::ref_yuv(&l, 15), (16, 8)),
+            2,
+            "1:1 alpha 0.6",
+        );
+
+        let l = YuvLayout::packed(Fourcc::Nv12, 64, 40);
+        let d = source(&l, 17);
+        let got = scene(
+            &mut r,
+            MODE,
+            Transform::Normal,
+            &[bg, draw(&d, whole(&l), (0, 2, 96, 60), 0.6)],
+        );
+        let scaled = etna_util::ref_scale_bilinear_hw(&etna_util::ref_yuv(&l, 17), whole(&l), 96, 60);
+        assert_close(&got, &fade(&scaled, (0, 2)), 3, "1.5x alpha 0.6");
+    }
+
+    /// NV12 at 0.75x drawn through 6 damage strips: bit-exact to the single-window draw.
+    #[test]
+    fn yuv_damage_windows_seamless() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let l = YuvLayout::packed(Fourcc::Nv12, 128, 80);
+        let d = source(&l, 19);
+        let dst = (0, 2, 96, 60);
+        let one = scene(&mut r, MODE, Transform::Normal, &[draw(&d, whole(&l), dst, 1.0)]);
+        let strips = SceneOp::Dmabuf {
+            dmabuf: d.clone(),
+            src: whole(&l),
+            dst,
+            damage: (0..6).map(|i| (i * 16, 0, 16, 60)).collect(),
+            opaque: vec![(0, 0, 96, 60)],
+            transform: Transform::Normal,
+            alpha: 1.0,
+        };
+        let got = scene(&mut r, MODE, Transform::Normal, &[strips]);
+        assert_close(&got, &one, 0, "6 strips vs one window");
+        // And the single window is the scaled model (not the sentinel).
+        let scaled = etna_util::ref_scale_bilinear_hw(&etna_util::ref_yuv(&l, 19), whole(&l), 96, 60);
+        assert_close(&one, &on_sentinel(MODE, &scaled, (0, 2)), 3, "0.75x");
+    }
+
+    /// An imported NV12 texture cannot be read back: `can_read_texture` is false and
+    /// `copy_texture` an `Unsupported` error.
+    #[test]
+    fn yuv_texture_is_not_readable() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let l = YuvLayout::packed(Fourcc::Nv12, 64, 48);
+        let d = source(&l, 21);
+        let tex = r.import_dmabuf(&d, None).expect("import NV12");
+        assert!(!r.can_read_texture(&tex).unwrap());
+        let res = r.copy_texture(&tex, Rectangle::from_size((64, 48).into()), Fourcc::Argb8888);
+        assert!(matches!(res, Err(EtnaError::Unsupported(_))), "{:?}", res.err());
+    }
+
+    /// Smooth NV12 and YUV420 at 1:1 and 0.5×, etna against GLES on RGB (the target is XRGB):
+    /// mean ≤ 1.5 and max ≤ 16 (GLES interpolates chroma, the 2D core takes the nearest sample).
+    /// The etna side is checked against the CPU model in any case. GLES is a reference only
+    /// where it can import the buffer and itself meets the same bar against the CPU model;
+    /// otherwise the reason is printed and only the etna side is checked. (Measured on the
+    /// Comet: Mesa's GLES draws NV12 wrong, even a uniform colour, while its YUV420 is within 1
+    /// of the BT.601 model.)
+    #[test]
+    fn yuv_matches_gles() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let mut g = etna_util::gles_renderer().expect("GlesRenderer on renderD128");
+        let mut compared = 0;
+        for f in [Fourcc::Nv12, Fourcc::Yuv420] {
+            let l = YuvLayout::packed(f, 64, 48);
+            let d = etna_util::yuv_dmabuf(&l).unwrap();
+            let img = etna_util::smooth_yuv(&d, &l);
+            for (dw, dh) in [(64, 48), (32, 24)] {
+                let dst = (16, 8, dw, dh);
+                let what = format!("{f:?} {dw}x{dh}");
+                let ops = [draw(&d, whole(&l), dst, 1.0)];
+                let etna = scene(&mut r, MODE, Transform::Normal, &ops);
+                let model = if dw == 64 {
+                    on_sentinel(MODE, &img, (16, 8))
+                } else {
+                    on_sentinel(
+                        MODE,
+                        &etna_util::ref_scale_bilinear_hw(&img, whole(&l), dw, dh),
+                        (16, 8),
+                    )
+                };
+                assert_close(
+                    &etna,
+                    &model,
+                    if dw == 64 { 0 } else { 3 },
+                    &format!("{what} vs CPU model"),
+                );
+                let inside = |x: usize, y: usize| {
+                    let (x, y) = (x as i32, y as i32);
+                    x >= dst.0 && y >= dst.1 && x < dst.0 + dst.2 && y < dst.1 + dst.3
+                };
+                let gles = match run(&mut g, MODE, Transform::Normal, &ops) {
+                    Err(e) => {
+                        log(
+                            "YUVGLES",
+                            &what,
+                            &format!("GLES cannot draw it: {e:?}; etna checked against the CPU model only"),
+                        );
+                        continue;
+                    }
+                    Ok(gles) => etna_util::opaque(&gles),
+                };
+                let (gmean, gmax) = etna_util::diff_stats(&gles, &etna_util::opaque(&model), inside);
+                if gmean > 1.5 || gmax > 16 {
+                    log(
+                        "YUVGLES",
+                        &what,
+                        &format!(
+                            "GLES itself is off the BT.601 model (mean {gmean:.3} max {gmax}); etna checked against the CPU model only"
+                        ),
+                    );
+                    continue;
+                }
+                let (mean, max) = etna_util::diff_stats(&etna_util::opaque(&etna), &gles, inside);
+                log(
+                    "YUVGLES",
+                    &what,
+                    &format!(
+                        "etna vs GLES mean {mean:.3} max {max} (GLES vs model mean {gmean:.3} max {gmax})"
+                    ),
+                );
+                assert!(
+                    mean <= 1.5 && max <= 16,
+                    "{what}: mean {mean:.3} max {max} against GLES"
+                );
+                compared += 1;
+            }
+        }
+        // GLES is a usable reference for YUV420 on the Comet: at least those draws compared.
+        assert!(compared >= 2, "only {compared} draws compared against GLES");
     }
 }

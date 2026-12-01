@@ -224,7 +224,8 @@ pub(crate) fn validate_dmabuf(d: &Dmabuf) -> Result<(PixFormat, Tiling), EtnaErr
 }
 
 /// [`validate_dmabuf`] for a YUV format: LINEAR only, one plane per format plane, each stride
-/// covering its row and the stride field, every stride and offset a multiple of 4, at least
+/// covering its row and the stride field, every stride and offset a multiple of 4 (more for
+/// planar formats, see [`planar_alignment`]), at least
 /// 2×2 (packed: an even width). The BO sizes are checked after import, with [`check_planes_fit`].
 fn validate_yuv(d: &Dmabuf, format: PixFormat) -> Result<(PixFormat, Tiling), EtnaError> {
     let modifier = d.format().modifier;
@@ -247,13 +248,18 @@ fn validate_yuv(d: &Dmabuf, format: PixFormat) -> Result<(PixFormat, Tiling), Et
     if matches!(format, PixFormat::Yuyv | PixFormat::Uyvy) && !width.is_multiple_of(2) {
         return Err(EtnaError::BadLayout("packed 4:2:2 buffer of odd width"));
     }
-    for ((stride, offset), (row, _)) in d
+    for (i, ((stride, offset), (row, _))) in d
         .strides()
         .zip(d.offsets())
         .zip(format.plane_extents(width, height))
+        .enumerate()
     {
         if !stride.is_multiple_of(4) || !offset.is_multiple_of(4) {
             return Err(EtnaError::BadLayout("stride or offset not a multiple of 4"));
+        }
+        let (offset_align, stride_align) = planar_alignment(format, i);
+        if !offset.is_multiple_of(offset_align) || !stride.is_multiple_of(stride_align) {
+            return Err(EtnaError::BadLayout("YUV plane offset or stride misaligned"));
         }
         if stride > MAX_STRIDE {
             return Err(EtnaError::BadLayout("stride above the 18-bit stride field"));
@@ -263,6 +269,20 @@ fn validate_yuv(d: &Dmabuf, format: PixFormat) -> Result<(PixFormat, Tiling), Et
         }
     }
     Ok((format, Tiling::Linear))
+}
+
+/// The `(offset, stride)` alignment the video rasterizer needs for DRM plane `plane` of a YUV
+/// `format`, measured on the Comet's GC520L (phase 5): a planar Y plane starts 64-byte aligned
+/// with an 8-aligned stride; NV12's UV plane is 8-aligned in both; I420/YV12 chroma planes start
+/// 8-byte aligned (any 4-aligned stride). Packed 4:2:2 needs only the general 4. Anything less
+/// draws wrong pixels (no hang). BOs are page aligned, so plane offsets stand for addresses.
+fn planar_alignment(format: PixFormat, plane: usize) -> (u32, u32) {
+    match (format, plane) {
+        (PixFormat::Nv12 | PixFormat::Yuv420 | PixFormat::Yvu420, 0) => (64, 8),
+        (PixFormat::Nv12, _) => (8, 8),
+        (PixFormat::Yuv420 | PixFormat::Yvu420, _) => (8, 4),
+        _ => (4, 4),
+    }
 }
 
 /// Check that every plane of a LINEAR `width`×`height` image in `format` lies inside its BO:
@@ -941,8 +961,8 @@ mod tests {
         ok(Fourcc::Yvu420, 64, 48, &I420_64X48, PixFormat::Yvu420);
         ok(Fourcc::Yuyv, 64, 48, &[(0, 128)], PixFormat::Yuyv);
         ok(Fourcc::Uyvy, 64, 48, &[(0, 128)], PixFormat::Uyvy);
-        // Odd NV12: 14 UV rows of 2·21 = 42 bytes, stride 44.
-        ok(Fourcc::Nv12, 41, 27, &[(0, 44), (44 * 27, 44)], PixFormat::Nv12);
+        // Odd NV12: 14 UV rows of 2·21 = 42 bytes, stride 48 (planar strides are 8-aligned).
+        ok(Fourcc::Nv12, 41, 27, &[(0, 48), (48 * 27, 48)], PixFormat::Nv12);
     }
 
     #[test]
@@ -1033,5 +1053,72 @@ mod tests {
         // `mem_formats()` is `PixFormat::ALL`.
         assert!(PixFormat::ALL.iter().all(|f| !f.is_yuv()));
         assert_eq!(PixFormat::ALL.len(), 2);
+    }
+
+    /// The planar layout alignments measured on the Comet (phase 5 Task 2, device probe): the Y
+    /// plane starts 64-byte aligned with an 8-aligned stride, NV12's UV plane is 8-aligned in
+    /// offset and stride, I420/YV12 chroma planes 8-aligned in offset (stride 4 suffices);
+    /// packed 4:2:2 needs only 4. Every rejected layout here drew wrong pixels (no hang).
+    #[test]
+    fn yuv_planar_alignment_measured_on_device() {
+        let check = |fourcc, w, h, planes: &[(u32, u32)], accept: bool| {
+            let d = yuv_buf(fourcc, Modifier::Linear, w, h, planes);
+            let r = validate_dmabuf(&d);
+            if accept {
+                assert!(r.is_ok(), "{fourcc:?} {w}x{h} {planes:?}: {r:?}");
+            } else {
+                assert!(
+                    matches!(r, Err(EtnaError::BadLayout(_))),
+                    "{fourcc:?} {w}x{h} {planes:?}: {r:?}"
+                );
+            }
+        };
+        // Rejected: drew wrong on the device.
+        check(Fourcc::Nv12, 64, 48, &[(0, 68), (68 * 48, 68)], false);
+        check(Fourcc::Nv12, 64, 48, &[(0, 68), (68 * 48, 64)], false);
+        check(Fourcc::Nv12, 64, 48, &[(0, 64), (64 * 48, 68)], false);
+        check(Fourcc::Nv12, 64, 48, &[(0, 68), (68 * 48 + 4, 68)], false);
+        check(Fourcc::Nv12, 64, 48, &[(0, 64), (64 * 48 + 4, 64)], false);
+        check(Fourcc::Nv12, 648, 16, &[(0, 652), (652 * 16, 652)], false);
+        check(Fourcc::Nv12, 41, 27, &[(0, 44), (44 * 27, 44)], false);
+        check(Fourcc::Yuv420, 41, 27, &[(0, 44), (1188, 24), (1524, 24)], false);
+        check(
+            Fourcc::Yuv420,
+            64,
+            48,
+            &[(0, 68), (68 * 48, 32), (68 * 48 + 768, 32)],
+            false,
+        );
+        check(Fourcc::Yuv420, 64, 48, &[(0, 64), (3076, 32), (3848, 32)], false);
+        check(Fourcc::Yuv420, 64, 48, &[(0, 64), (3072, 32), (3844, 32)], false);
+        check(Fourcc::Yvu420, 64, 48, &[(0, 64), (3072, 32), (3844, 32)], false);
+        for yo in [4, 8, 16, 32] {
+            check(Fourcc::Nv12, 64, 48, &[(yo, 64), (8192, 64)], false);
+            check(Fourcc::Yuv420, 64, 48, &[(yo, 64), (8192, 32), (8960, 32)], false);
+        }
+        // Accepted: bit-exact on the device.
+        check(Fourcc::Nv12, 64, 48, &[(0, 72), (72 * 48, 72)], true);
+        check(Fourcc::Nv12, 64, 48, &[(0, 72), (72 * 48 + 8, 72)], true);
+        check(Fourcc::Nv12, 64, 48, &[(0, 64), (64 * 48 + 8, 64)], true);
+        check(Fourcc::Nv12, 648, 16, &[(0, 648), (648 * 16, 648)], true);
+        check(Fourcc::Nv12, 1080, 1240, &[(0, 1088), (1088 * 1248, 1088)], true);
+        check(
+            Fourcc::Yuv420,
+            648,
+            16,
+            &[(0, 648), (10368, 324), (12960, 324)],
+            true,
+        );
+        check(Fourcc::Yuv420, 41, 27, &[(0, 48), (1296, 24), (1632, 24)], true);
+        check(Fourcc::Yuv420, 64, 48, &[(0, 64), (3080, 32), (3848, 32)], true);
+        check(Fourcc::Yvu420, 64, 48, &[(0, 64), (3072, 36), (3936, 36)], true);
+        for yo in [64, 128, 4096] {
+            check(Fourcc::Nv12, 64, 48, &[(yo, 64), (8192, 64)], true);
+            check(Fourcc::Yuv420, 64, 48, &[(yo, 64), (8192, 32), (8960, 32)], true);
+        }
+        for (yo, stride) in [(4, 128), (8, 132), (16, 136)] {
+            check(Fourcc::Yuyv, 64, 48, &[(yo, stride)], true);
+            check(Fourcc::Uyvy, 64, 48, &[(yo, stride)], true);
+        }
     }
 }

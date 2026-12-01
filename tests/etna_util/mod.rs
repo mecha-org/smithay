@@ -429,6 +429,16 @@ pub enum SceneOp {
         transform: smithay::utils::Transform,
         alpha: f32,
     },
+    /// `Frame::render_texture_from_to` of `dmabuf`, imported with `ImportDma`.
+    Dmabuf {
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        src: (f64, f64, f64, f64),
+        dst: (i32, i32, i32, i32),
+        damage: Vec<(i32, i32, i32, i32)>,
+        opaque: Vec<(i32, i32, i32, i32)>,
+        transform: smithay::utils::Transform,
+        alpha: f32,
+    },
 }
 
 /// `argb` (premultiplied) as a colour.
@@ -450,6 +460,7 @@ pub fn render_scene<R>(
 where
     R: smithay::backend::renderer::Renderer
         + smithay::backend::renderer::ImportMem
+        + smithay::backend::renderer::ImportDma
         + smithay::backend::renderer::Bind<smithay::backend::allocator::dmabuf::Dmabuf>,
 {
     use smithay::{
@@ -461,13 +472,15 @@ where
     let rects = |v: &[(i32, i32, i32, i32)]| v.iter().copied().map(rect).collect::<Vec<_>>();
     let mut textures = Vec::new();
     for op in ops {
-        if let SceneOp::Texture { img, fourcc, .. } = op {
-            textures.push(r.import_memory(
+        match op {
+            SceneOp::Texture { img, fourcc, .. } => textures.push(r.import_memory(
                 &img.bytes(),
                 *fourcc,
                 (img.w as i32, img.h as i32).into(),
                 false,
-            )?);
+            )?),
+            SceneOp::Dmabuf { dmabuf, .. } => textures.push(r.import_dmabuf(dmabuf, None)?),
+            _ => {}
         }
     }
     let sync = {
@@ -481,6 +494,15 @@ where
                     frame.draw_solid(rect(*dst), &rects(damage), color(*argb))?
                 }
                 SceneOp::Texture {
+                    src,
+                    dst,
+                    damage,
+                    opaque,
+                    transform,
+                    alpha,
+                    ..
+                }
+                | SceneOp::Dmabuf {
                     src,
                     dst,
                     damage,
@@ -619,4 +641,349 @@ pub fn opaque(img: &Img) -> Img {
         h: img.h,
         px: img.px.iter().map(|p| p | 0xff00_0000).collect(),
     }
+}
+
+// --- YUV dmabufs (ported from g2d-probe/src/img.c) ---------------------------------------------
+
+/// The plane layout of a LINEAR YUV dmabuf: per DRM plane its stride and offset (unused planes
+/// 0). With `separate_bos` every plane lives in its own buffer (its offset into that buffer);
+/// otherwise all planes share one buffer, as one fd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YuvLayout {
+    pub fourcc: smithay::backend::allocator::Fourcc,
+    pub w: u32,
+    pub h: u32,
+    pub strides: [u32; 3],
+    pub offsets: [u32; 3],
+    pub separate_bos: bool,
+}
+
+fn align(v: u32, a: u32) -> u32 {
+    v.div_ceil(a) * a
+}
+
+impl YuvLayout {
+    /// The minimal strides the 2D core accepts (4-aligned; planar Y and NV12 UV strides
+    /// 8-aligned, as measured on the Comet), the planes contiguous in one buffer (chroma planes
+    /// starting 8-aligned).
+    pub fn packed(fourcc: smithay::backend::allocator::Fourcc, w: u32, h: u32) -> YuvLayout {
+        use smithay::backend::allocator::Fourcc;
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let (strides, offsets) = match fourcc {
+            Fourcc::Nv12 => {
+                let (ys, cs) = (align(w, 8), align(2 * cw, 8));
+                ([ys, cs, 0], [0, ys * h, 0])
+            }
+            Fourcc::Yuv420 | Fourcc::Yvu420 => {
+                let (ys, cs) = (align(w, 8), align(cw, 4));
+                ([ys, cs, cs], [0, ys * h, align(ys * h + cs * ch, 8)])
+            }
+            Fourcc::Yuyv | Fourcc::Uyvy => ([align(2 * w, 4), 0, 0], [0, 0, 0]),
+            f => panic!("not a YUV fourcc: {f:?}"),
+        };
+        YuvLayout {
+            fourcc,
+            w,
+            h,
+            strides,
+            offsets,
+            separate_bos: false,
+        }
+    }
+
+    /// `(bytes per row, rows)` of each DRM plane.
+    pub fn extents(&self) -> Vec<(u32, u32)> {
+        use smithay::backend::allocator::Fourcc;
+        let (cw, ch) = (self.w.div_ceil(2), self.h.div_ceil(2));
+        match self.fourcc {
+            Fourcc::Nv12 => vec![(self.w, self.h), (2 * cw, ch)],
+            Fourcc::Yuv420 | Fourcc::Yvu420 => vec![(self.w, self.h), (cw, ch), (cw, ch)],
+            _ => vec![(2 * self.w, self.h)],
+        }
+    }
+
+    /// The byte just past each plane's last row: `offset + stride·(rows − 1) + row`.
+    fn plane_ends(&self) -> Vec<u64> {
+        self.extents()
+            .iter()
+            .enumerate()
+            .map(|(i, &(row, rows))| {
+                self.offsets[i] as u64 + self.strides[i] as u64 * (rows as u64 - 1) + row as u64
+            })
+            .collect()
+    }
+}
+
+/// The size of the buffer behind `fd` (its end), as the kernel reports it.
+fn fd_size(fd: std::os::fd::BorrowedFd<'_>) -> Result<u64, String> {
+    use std::io::Seek;
+    let mut f = std::fs::File::from(fd.try_clone_to_owned().map_err(|e| e.to_string())?);
+    f.seek(std::io::SeekFrom::End(0)).map_err(|e| e.to_string())
+}
+
+/// A LINEAR ARGB8888 GBM buffer of at least `bytes` bytes (measured from offset 0 of its fd), as
+/// its shared fd.
+#[cfg(feature = "backend_gbm")]
+fn argb_backing(bytes: u64) -> Result<std::sync::Arc<std::os::fd::OwnedFd>, String> {
+    use smithay::backend::allocator::Fourcc;
+    const W: u32 = 1024;
+    let rows = bytes.div_ceil(W as u64 * 4).max(1) as u32;
+    let d = gbm_dmabuf(Fourcc::Argb8888, W, rows)?;
+    let fd = d.handles().next().ok_or("no planes")?;
+    let size = fd_size(fd)?;
+    if size < bytes {
+        return Err(format!("GBM buffer of {size} bytes, {bytes} needed"));
+    }
+    Ok(std::sync::Arc::new(
+        fd.try_clone_to_owned().map_err(|e| e.to_string())?,
+    ))
+}
+
+/// A LINEAR YUV dmabuf with layout `l`, backed by LINEAR ARGB8888 GBM buffers large enough for
+/// its planes (one shared by every plane, or one per plane with `separate_bos`).
+#[cfg(feature = "backend_gbm")]
+pub fn yuv_dmabuf(l: &YuvLayout) -> Result<smithay::backend::allocator::dmabuf::Dmabuf, String> {
+    use smithay::backend::allocator::{
+        Modifier,
+        dmabuf::{Dmabuf, DmabufFlags},
+    };
+    let ends = l.plane_ends();
+    let mut b = Dmabuf::builder(
+        (l.w as i32, l.h as i32),
+        l.fourcc,
+        Modifier::Linear,
+        DmabufFlags::empty(),
+    );
+    if l.separate_bos {
+        for (i, &end) in ends.iter().enumerate() {
+            b.add_plane(argb_backing(end)?, l.offsets[i], l.strides[i]);
+        }
+    } else {
+        let fd = argb_backing(ends.iter().copied().max().unwrap())?;
+        for i in 0..ends.len() {
+            b.add_plane(fd.clone(), l.offsets[i], l.strides[i]);
+        }
+    }
+    b.build().ok_or_else(|| "no planes".to_string())
+}
+
+/// The samples of a YUV image, per component plane: `y` is `w`×`h`; `u` and `v` are `cw`×`ch`
+/// (4:2:0: half width and height, rounded up; 4:2:2: half width).
+#[derive(Debug, Clone)]
+pub struct YuvSamples {
+    pub w: usize,
+    pub h: usize,
+    pub cw: usize,
+    pub ch: usize,
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+}
+
+fn is_packed(fourcc: smithay::backend::allocator::Fourcc) -> bool {
+    use smithay::backend::allocator::Fourcc;
+    matches!(fourcc, Fourcc::Yuyv | Fourcc::Uyvy)
+}
+
+impl YuvSamples {
+    /// `f(x, y) -> (Y, U, V)`; chroma sample `(cx, cy)` takes U from `f` at its first covered
+    /// pixel and V likewise, except packed 4:2:2, whose V comes from the pair's second pixel (as
+    /// `image_fill_pattern` writes YUYV).
+    fn new(l: &YuvLayout, f: impl Fn(usize, usize) -> (u8, u8, u8)) -> YuvSamples {
+        let (w, h) = (l.w as usize, l.h as usize);
+        let packed = is_packed(l.fourcc);
+        let (cw, ch) = (w.div_ceil(2), if packed { h } else { h.div_ceil(2) });
+        let y = (0..h)
+            .flat_map(|j| (0..w).map(move |i| (i, j)))
+            .map(|(i, j)| f(i, j).0)
+            .collect();
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let py = if packed { cy } else { 2 * cy };
+                u.push(f(2 * cx, py).1);
+                v.push(f(if packed { 2 * cx + 1 } else { 2 * cx }, py).2);
+            }
+        }
+
+        YuvSamples {
+            w,
+            h,
+            cw,
+            ch,
+            y,
+            u,
+            v,
+        }
+    }
+
+    /// The image as the 2D core converts it: BT.601 limited, nearest chroma
+    /// (`ref_yuv_image_to_xrgb` without chroma interpolation).
+    pub fn to_xrgb(&self) -> Img {
+        let vsub = self.ch != self.h;
+        Img::new(self.w, self.h, |x, y| {
+            let c = (if vsub { y / 2 } else { y }) * self.cw + x / 2;
+            ref_yuv_to_xrgb(self.y[y * self.w + x], self.u[c], self.v[c])
+        })
+    }
+
+    /// Whether U and V differ at every chroma sample.
+    pub fn u_ne_v_everywhere(&self) -> bool {
+        self.u.iter().zip(&self.v).all(|(u, v)| u != v)
+    }
+}
+
+/// `ref_yuv_to_xrgb`, BT.601 limited range (the integer matrices the hardware is bit-exact to).
+pub fn ref_yuv_to_xrgb(y: u8, u: u8, v: u8) -> u32 {
+    let (a, b, c) = (y as i32 - 16, u as i32 - 128, v as i32 - 128);
+    let r = (298 * a + 410 * c + 128) >> 8;
+    let g = (298 * a - 101 * b - 209 * c + 128) >> 8;
+    let bl = (298 * a + 519 * b + 128) >> 8;
+    let cl = |v: i32| v.clamp(0, 255) as u32;
+    0xff00_0000 | cl(r) << 16 | cl(g) << 8 | cl(bl)
+}
+
+/// `yuv_pattern_at` of a `w`×`h` image.
+fn yuv_pattern_at(x: usize, y: usize, w: usize, h: usize, seed: u32) -> (u8, u8, u8) {
+    let (x, y, w, h) = (x as u32, y as u32, w as u32, h as u32);
+    let (wd, hd) = (if w > 1 { w - 1 } else { 1 }, if h > 1 { h - 1 } else { 1 });
+    let yy = 16 + (x * 219 / wd + ((x >> 3) ^ (y >> 3) ^ seed) % 7) % 220;
+    let u = 16 + (x + y + seed * 5) * 224 / (wd + hd + seed * 5 + 1);
+    let v = 240 - (y * 224 / hd);
+    (yy as u8, u as u8, v as u8)
+}
+
+/// The probe pattern of layout `l` with `seed`, with one change: V is moved 64 away from U
+/// wherever they would be equal. U and V then differ at every sample, so a U/V plane swap
+/// (YVU420 read as YUV420) changes every pixel.
+pub fn yuv_pattern(l: &YuvLayout, seed: u32) -> YuvSamples {
+    let (w, h) = (l.w as usize, l.h as usize);
+    let mut s = YuvSamples::new(l, |x, y| yuv_pattern_at(x, y, w, h, seed));
+    for (u, v) in s.u.iter().zip(s.v.iter_mut()) {
+        if *v == *u {
+            *v = if *u >= 128 { *u - 64 } else { *u + 64 };
+        }
+    }
+    s
+}
+
+/// A smooth pattern (for comparisons against GLES, whose chroma is interpolated): luma a full
+/// diagonal ramp, chroma gentle ramps around grey (U along x, V along y).
+pub fn smooth_pattern(l: &YuvLayout) -> YuvSamples {
+    let (w, h) = (l.w as usize, l.h as usize);
+    YuvSamples::new(l, |x, y| {
+        let yy = 16 + (x * 120 / (w - 1) + y * 99 / (h - 1));
+        let u = 108 + x * 40 / (w - 1);
+        let v = 148 - y * 40 / (h - 1);
+        (yy as u8, u as u8, v as u8)
+    })
+}
+
+/// Map the buffer behind plane `i` of `d` from offset 0 (plane offsets need not be page
+/// aligned) and let `f` write it.
+#[cfg(feature = "backend_gbm")]
+fn with_plane_buffer(d: &smithay::backend::allocator::dmabuf::Dmabuf, i: usize, f: impl FnOnce(&mut [u8])) {
+    use smithay::backend::allocator::{
+        Fourcc, Modifier,
+        dmabuf::{Dmabuf, DmabufFlags, DmabufMappingMode, DmabufSyncFlags},
+    };
+    let fd = d.handles().nth(i).expect("plane").try_clone_to_owned().unwrap();
+    let mut b = Dmabuf::builder((1, 1), Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+    b.add_plane(fd, 0, 4);
+    let whole = b.build().unwrap();
+    let map = whole
+        .map_plane(0, DmabufMappingMode::READ | DmabufMappingMode::WRITE)
+        .expect("map_plane");
+    whole
+        .sync_plane(0, DmabufSyncFlags::START | DmabufSyncFlags::WRITE)
+        .expect("sync start");
+    // SAFETY: the whole mapping, writable, alive until `map` drops below.
+    f(unsafe { std::slice::from_raw_parts_mut(map.ptr() as *mut u8, map.length()) });
+    whole
+        .sync_plane(0, DmabufSyncFlags::END | DmabufSyncFlags::WRITE)
+        .expect("sync end");
+}
+
+/// Write `s` into `d`, laid out as `l`.
+#[cfg(feature = "backend_gbm")]
+pub fn write_samples(d: &smithay::backend::allocator::dmabuf::Dmabuf, l: &YuvLayout, s: &YuvSamples) {
+    use smithay::backend::allocator::Fourcc;
+    let (st, of) = (l.strides.map(|v| v as usize), l.offsets.map(|v| v as usize));
+    let put = |i: usize, f: &dyn Fn(&mut dyn FnMut(usize, u8))| {
+        with_plane_buffer(d, i, |m| f(&mut |at, b| m[of[i] + at] = b));
+    };
+    match l.fourcc {
+        Fourcc::Yuyv | Fourcc::Uyvy => {
+            let (yo, uo, vo) = if l.fourcc == Fourcc::Yuyv {
+                (0, 1, 3)
+            } else {
+                (1, 0, 2)
+            };
+            put(0, &|w| {
+                for y in 0..s.h {
+                    for cx in 0..s.cw {
+                        let at = y * st[0] + cx * 4;
+                        w(at + yo, s.y[y * s.w + 2 * cx]);
+                        w(at + yo + 2, s.y[y * s.w + 2 * cx + 1]);
+                        w(at + uo, s.u[y * s.cw + cx]);
+                        w(at + vo, s.v[y * s.cw + cx]);
+                    }
+                }
+            });
+        }
+        f => {
+            put(0, &|w| {
+                for y in 0..s.h {
+                    for x in 0..s.w {
+                        w(y * st[0] + x, s.y[y * s.w + x]);
+                    }
+                }
+            });
+            let chroma = |i: usize, c: &[u8], step: usize, first: usize| {
+                put(i, &|w| {
+                    for cy in 0..s.ch {
+                        for cx in 0..s.cw {
+                            w(cy * st[i] + cx * step + first, c[cy * s.cw + cx]);
+                        }
+                    }
+                });
+            };
+            match f {
+                Fourcc::Nv12 => {
+                    chroma(1, &s.u, 2, 0);
+                    chroma(1, &s.v, 2, 1);
+                }
+                // DRM YUV420: plane 1 Cb (U), plane 2 Cr (V); YVU420 the other way round.
+                Fourcc::Yuv420 => {
+                    chroma(1, &s.u, 1, 0);
+                    chroma(2, &s.v, 1, 0);
+                }
+                Fourcc::Yvu420 => {
+                    chroma(1, &s.v, 1, 0);
+                    chroma(2, &s.u, 1, 0);
+                }
+                f => panic!("not a YUV fourcc: {f:?}"),
+            }
+        }
+    }
+}
+
+/// Write the probe pattern (`image_fill_pattern` of a YUV image, see [`yuv_pattern`]) with
+/// `seed` into `d`, laid out as `l`.
+#[cfg(feature = "backend_gbm")]
+pub fn write_yuv(d: &smithay::backend::allocator::dmabuf::Dmabuf, l: &YuvLayout, seed: u32) {
+    write_samples(d, l, &yuv_pattern(l, seed));
+}
+
+/// `ref_yuv_image_to_xrgb` of the probe pattern: BT.601 limited, nearest chroma.
+pub fn ref_yuv(l: &YuvLayout, seed: u32) -> Img {
+    yuv_pattern(l, seed).to_xrgb()
+}
+
+/// Write [`smooth_pattern`] into `d`, laid out as `l`; returns its CPU conversion.
+#[cfg(feature = "backend_gbm")]
+pub fn smooth_yuv(d: &smithay::backend::allocator::dmabuf::Dmabuf, l: &YuvLayout) -> Img {
+    let s = smooth_pattern(l);
+    write_samples(d, l, &s);
+    s.to_xrgb()
 }

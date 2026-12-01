@@ -222,6 +222,10 @@ pub(crate) fn trim_to_texture(
 /// as `transform` maps it. Damage is clipped to `dst`; empty results are dropped. With
 /// `alpha == 1`, regions where the texture is known to be opaque (no alpha channel, or inside
 /// `opaque`) are copied, the rest blended; with `alpha < 1` everything blends.
+///
+/// With `force_filter` (a YUV texture, which only the filter blit can read) a 1:1 draw is
+/// planned as [`DrawPlan::Filtered`] too, with the same source, destination, windows, alpha and
+/// transform.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_texture_draw(
     src: Rectangle<f64, BufferCoord>,
@@ -232,6 +236,7 @@ pub(crate) fn plan_texture_draw(
     alpha: f32,
     tex_has_alpha: bool,
     transform: Transform,
+    force_filter: bool,
 ) -> DrawPlan {
     let a = alpha_u8(alpha);
     let src_ok = src.loc.x.is_finite()
@@ -273,7 +278,7 @@ pub(crate) fn plan_texture_draw(
         && whole(src.loc.x)
         && whole(src.loc.y);
     let dst_rect = to_rect(dst);
-    if unscaled {
+    if unscaled && !force_filter {
         // Integer source origin, moved inside the texture where the size allows; a source
         // larger than the texture keeps its origin and is trimmed to it below.
         let clamp = |v: f64, len: i32, tex: i32| {
@@ -530,6 +535,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         let (copy, blend, _) = unscaled(p);
         assert!(blend.is_empty());
@@ -547,6 +553,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         let (copy, blend, _) = unscaled(p);
         assert!(blend.is_empty());
@@ -564,6 +571,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         let (copy, blend, alpha) = unscaled(p);
         assert_eq!(alpha, 255);
@@ -585,6 +593,7 @@ mod tests {
             1.0,
             true,
             Transform::Normal,
+            false,
         );
         let (copy, blend, _) = unscaled(p);
         let copy_d: Vec<Rect> = copy.iter().map(|p| p.1).collect();
@@ -618,6 +627,7 @@ mod tests {
                 0.5,
                 has_alpha,
                 Transform::Normal,
+                false,
             );
             let (copy, blend, alpha) = unscaled(p);
             assert!(copy.is_empty());
@@ -651,6 +661,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         let (src, dst, copy, blend, alpha) = filtered(p);
         assert_eq!(src, (2.5, 3.0, 10.0, 10.0));
@@ -668,6 +679,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         filtered(p);
     }
@@ -684,6 +696,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         let (copy, _, _) = unscaled(p);
         assert_eq!(copy, vec![(Rect::new(2, 4, 10, 10), Rect::new(0, 0, 10, 10))]);
@@ -700,6 +713,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         filtered(p);
         // Just past the 1e-3 tolerance on one axis.
@@ -712,6 +726,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         filtered(p);
     }
@@ -728,6 +743,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         let (src, dst, copy, blend, alpha) = filtered(p);
         assert_eq!(src, (0.5, 0.25, 20.0, 20.0));
@@ -747,6 +763,7 @@ mod tests {
             1.0,
             true,
             Transform::Normal,
+            false,
         );
         let (_, d, copy, blend, _) = filtered(p);
         assert_eq!(d, Rect::new(10, 20, 40, 30));
@@ -772,6 +789,7 @@ mod tests {
             0.6,
             false,
             Transform::Normal,
+            false,
         );
         let (_, _, copy, blend, alpha) = filtered(p);
         assert!(copy.is_empty());
@@ -1045,6 +1063,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         ));
         assert!(blend.is_empty());
         assert_eq!(copy, vec![(Rect::new(0, 0, 80, 80), Rect::new(0, 0, 80, 80))]);
@@ -1065,6 +1084,7 @@ mod tests {
             1.0,
             false,
             t,
+            false,
         );
         let DrawPlan::Unscaled {
             copy,
@@ -1146,6 +1166,7 @@ mod tests {
             1.0,
             false,
             Transform::_90,
+            false,
         );
         match p {
             DrawPlan::Unscaled {
@@ -1171,6 +1192,7 @@ mod tests {
             1.0,
             false,
             Transform::_90,
+            false,
         );
         assert!(matches!(p, DrawPlan::Filtered { .. }), "{p:?}");
     }
@@ -1186,6 +1208,7 @@ mod tests {
             1.0,
             false,
             Transform::_270,
+            false,
         );
         match p {
             DrawPlan::Filtered {
@@ -1292,6 +1315,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         let (src, dst, copy, _, _) = filtered(p);
         assert_eq!(src, (0.0, 0.0, 50.0, 50.0));
@@ -1307,6 +1331,7 @@ mod tests {
             1.0,
             false,
             Transform::Normal,
+            false,
         );
         assert_eq!(p, DrawPlan::Nothing);
     }
@@ -1323,6 +1348,7 @@ mod tests {
             1.0,
             false,
             Transform::_90,
+            false,
         );
         match p {
             DrawPlan::Filtered {
@@ -1360,6 +1386,7 @@ mod tests {
                                 1.0,
                                 false,
                                 t,
+                                false,
                             );
                             if let DrawPlan::Filtered { src: s, dst: d, .. } = p {
                                 n += 1;
@@ -1376,5 +1403,69 @@ mod tests {
             }
         }
         assert!(n > 1000, "only {n} filtered plans");
+    }
+
+    #[test]
+    fn force_filter_turns_unscaled_into_filtered() {
+        // A 1:1 draw (with damage and an opaque region on an alpha texture: copy and blend
+        // windows), forced: the same src, dst, windows, alpha and transform, as `Filtered`.
+        let plan = |force: bool, t: Transform, dst: Rectangle<i32, Physical>| {
+            plan_texture_draw(
+                srcf(4.0, 6.0, 20.0, 10.0),
+                tex(40, 30),
+                dst,
+                &[r(0, 0, 500, 500)],
+                &[r(100, 50, 8, 100)],
+                1.0,
+                true,
+                t,
+                force,
+            )
+        };
+        let (copy, blend) = match plan(false, Transform::Normal, r(100, 50, 20, 10)) {
+            DrawPlan::Unscaled {
+                copy,
+                blend,
+                transform: Transform::Normal,
+                ..
+            } => (copy, blend),
+            p => panic!("expected Unscaled, got {p:?}"),
+        };
+        assert!(!copy.is_empty() && !blend.is_empty());
+        match plan(true, Transform::Normal, r(100, 50, 20, 10)) {
+            DrawPlan::Filtered {
+                src,
+                dst,
+                copy_windows,
+                blend_windows,
+                alpha,
+                transform,
+            } => {
+                assert_eq!(src, (4.0, 6.0, 20.0, 10.0));
+                assert_eq!(dst, Rect::new(100, 50, 20, 10));
+                assert_eq!(copy_windows, copy.iter().map(|&(_, d)| d).collect::<Vec<_>>());
+                assert_eq!(blend_windows, blend.iter().map(|&(_, d)| d).collect::<Vec<_>>());
+                assert_eq!((alpha, transform), (255, Transform::Normal));
+            }
+            p => panic!("expected Filtered, got {p:?}"),
+        }
+        // Under _90 (a 10x20 dst is 1:1 for the 20x10 source) the Filtered plan carries _90.
+        assert!(matches!(
+            plan(false, Transform::_90, r(100, 50, 10, 20)),
+            DrawPlan::Unscaled {
+                transform: Transform::_90,
+                ..
+            }
+        ));
+        match plan(true, Transform::_90, r(100, 50, 10, 20)) {
+            DrawPlan::Filtered {
+                src, dst, transform, ..
+            } => {
+                assert_eq!(transform, Transform::_90);
+                assert_eq!(src, (4.0, 6.0, 20.0, 10.0));
+                assert_eq!(dst, Rect::new(100, 50, 10, 20));
+            }
+            p => panic!("expected Filtered, got {p:?}"),
+        }
     }
 }
