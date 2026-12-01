@@ -1068,7 +1068,9 @@ impl Blit for EtnaRenderer {
     }
 }
 
-/// Internals re-exported for the device tests in `tests/etna_pixels.rs`. Not a stable API.
+/// Internals re-exported for the device tests in `tests/etna_pixels.rs`. Not a stable API: it can
+/// submit arbitrary command streams, so it exists only with the `renderer_test` feature.
+#[cfg(feature = "renderer_test")]
 #[doc(hidden)]
 pub mod test_support {
     pub use super::cmd::{CmdBuf, GL_FLUSH_CACHE, GL_FLUSH_CACHE_PE2D};

@@ -12,6 +12,7 @@ use super::regs::*;
 use super::surface::MAX_DIM;
 use crate::utils::{Physical, Rectangle, Size, Transform};
 
+#[cfg(any(test, feature = "renderer_test"))]
 pub use super::regs::{
     VIVS_GL_FLUSH_CACHE as GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_PE2D as GL_FLUSH_CACHE_PE2D,
 };
@@ -202,6 +203,7 @@ impl CmdBuf {
     }
 
     /// Number of words.
+    #[cfg(any(test, feature = "renderer_test"))]
     pub fn len(&self) -> usize {
         self.words.len()
     }

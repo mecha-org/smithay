@@ -152,11 +152,13 @@ impl<T: Clone> ScratchPool<T> {
     }
 
     /// Items in the pool.
+    #[cfg(any(test, feature = "renderer_test"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// The largest width and the largest height of the items in the pool (`(0, 0)` if empty).
+    #[cfg(feature = "renderer_test")]
     pub(crate) fn max_size(&self) -> (u32, u32) {
         self.entries
             .iter()

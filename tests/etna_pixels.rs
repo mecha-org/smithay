@@ -1,6 +1,6 @@
 //! Device tests for the etnaviv 2D renderer. They run on the Comet through
 //! `bench/g2d/run-etna-tests.sh` and skip on machines without a 2D core.
-#![cfg(feature = "renderer_etna")]
+#![cfg(all(feature = "renderer_etna", feature = "renderer_test"))]
 
 mod etna_util;
 

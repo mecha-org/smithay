@@ -532,6 +532,7 @@ impl Surface {
     }
 
     /// Read a linear surface back as `width * height` pixels (for the device tests).
+    #[cfg(feature = "renderer_test")]
     pub(crate) fn read_linear(&self) -> Result<Vec<u32>, EtnaError> {
         let all = Rectangle::from_size((self.width as i32, self.height as i32).into());
         Ok(self

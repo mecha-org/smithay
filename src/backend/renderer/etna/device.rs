@@ -246,26 +246,31 @@ impl Device {
     }
 
     /// The render node fd.
+    #[cfg(feature = "renderer_test")]
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 
     /// Core index on the render node.
+    #[cfg(feature = "renderer_test")]
     pub fn core(&self) -> u32 {
         self.core
     }
 
     /// `ETNA_GPU_MODEL`, e.g. `0x520`.
+    #[cfg(feature = "renderer_test")]
     pub fn model(&self) -> u32 {
         self.model
     }
 
     /// `ETNA_GPU_REVISION`, e.g. `0x5341`.
+    #[cfg(feature = "renderer_test")]
     pub fn revision(&self) -> u32 {
         self.revision
     }
 
     /// `ETNA_GPU_FEATURES_0..=6`.
+    #[cfg(feature = "renderer_test")]
     pub fn features(&self) -> &[u64; 7] {
         &self.features
     }

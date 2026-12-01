@@ -1,5 +1,6 @@
 //! Helpers for the etnaviv 2D device tests. On a machine without a 2D core
 //! (or without libdrm_etnaviv) every helper returns `None` and the tests skip.
+#![cfg(all(feature = "renderer_etna", feature = "renderer_test"))]
 #![allow(dead_code)]
 
 use smithay::backend::renderer::etna::{
