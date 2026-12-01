@@ -15,14 +15,14 @@ pub fn skip() {
 
 /// A renderer on the first 2D core, or `None` when there is none.
 pub fn renderer() -> Option<EtnaRenderer> {
-    let (fd, _) = find_2d_device().expect("probe failed")?;
-    Some(EtnaRenderer::new(fd).expect("EtnaRenderer::new"))
+    let core = find_2d_device().expect("probe failed")?;
+    Some(EtnaRenderer::new(core.fd).expect("EtnaRenderer::new"))
 }
 
 /// A raw device on the first 2D core, or `None` when there is none.
 pub fn device() -> Option<Device> {
-    let (fd, _) = find_2d_device().expect("probe failed")?;
-    Some(Device::new(fd).expect("Device::new"))
+    let core = find_2d_device().expect("probe failed")?;
+    Some(Device::new(core.fd).expect("Device::new"))
 }
 
 #[cfg(feature = "backend_gbm")]

@@ -28,11 +28,12 @@ fn probe_finds_gc520l_core() {
     let Some(_r) = etna_util::renderer() else {
         return skip();
     };
-    let Some((fd, path)) = find_2d_device().unwrap() else {
+    let Some(core) = find_2d_device().unwrap() else {
         return skip();
     };
-    let dev = Device::new(fd).unwrap();
-    assert_eq!(path, PathBuf::from("/dev/dri/renderD128"));
+    assert_eq!(core.path, PathBuf::from("/dev/dri/renderD128"));
+    assert_eq!((core.model, core.revision), (0x520, 0x5341));
+    let dev = Device::new(core.fd).unwrap();
     assert_eq!((dev.core(), dev.model(), dev.revision()), (1, 0x520, 0x5341));
 }
 

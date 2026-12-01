@@ -52,26 +52,54 @@ fn is_etnaviv(fd: BorrowedFd<'_>) -> bool {
         .unwrap_or(false)
 }
 
+/// A 2D-only core found by [`probe_core`]; the caller owns `gpu`.
+struct Probed {
+    core: u32,
+    gpu: *mut ffi::etna_gpu,
+    model: u32,
+    revision: u32,
+}
+
+/// One `etna_gpu_get_param` value of a live `gpu`.
+fn gpu_param(lib: &Lib, gpu: *mut ffi::etna_gpu, param: i32) -> Result<u64, EtnaError> {
+    let mut v = 0u64;
+    // SAFETY: gpu is live; v outlives the call.
+    match unsafe { (lib.etna_gpu_get_param)(gpu, param, &mut v) } {
+        0 => Ok(v),
+        _ => Err(EtnaError::Device("etna_gpu_get_param")),
+    }
+}
+
 /// First core of `dev` with the 2D pipe and without the 3D pipe; the same rule as g2d-probe `g2d_open`.
-/// Returns the core index and its `etna_gpu`, which the caller owns.
-fn probe_core(lib: &Lib, dev: *mut ffi::etna_device) -> Result<Option<(u32, *mut ffi::etna_gpu)>, EtnaError> {
+/// Returns the core index, its `etna_gpu` (which the caller owns), model and revision.
+fn probe_core(lib: &Lib, dev: *mut ffi::etna_device) -> Result<Option<Probed>, EtnaError> {
     for core in 0..MAX_CORES {
         // SAFETY: dev is a live etna_device.
         let gpu = unsafe { (lib.etna_gpu_new)(dev, core) };
         if gpu.is_null() {
             break; // no such core
         }
-        let mut f0 = 0u64;
-        // SAFETY: gpu is live; f0 outlives the call.
-        let ret = unsafe { (lib.etna_gpu_get_param)(gpu, ffi::ETNA_GPU_FEATURES_0, &mut f0) };
-        if ret != 0 {
-            unsafe { (lib.etna_gpu_del)(gpu) };
-            return Err(EtnaError::Device("etna_gpu_get_param(FEATURES_0)"));
+        let probed = gpu_param(lib, gpu, ffi::ETNA_GPU_FEATURES_0).and_then(|f0| {
+            if f0 & ffi::CHIP_FEATURES_PIPE_2D == 0 || f0 & ffi::CHIP_FEATURES_PIPE_3D != 0 {
+                return Ok(None);
+            }
+            Ok(Some(Probed {
+                core,
+                gpu,
+                model: gpu_param(lib, gpu, ffi::ETNA_GPU_MODEL)? as u32,
+                revision: gpu_param(lib, gpu, ffi::ETNA_GPU_REVISION)? as u32,
+            }))
+        });
+        match probed {
+            Ok(Some(p)) => return Ok(Some(p)),
+            // SAFETY: gpu is live and not handed out.
+            Ok(None) => unsafe { (lib.etna_gpu_del)(gpu) },
+            Err(err) => {
+                // SAFETY: as above.
+                unsafe { (lib.etna_gpu_del)(gpu) };
+                return Err(err);
+            }
         }
-        if f0 & ffi::CHIP_FEATURES_PIPE_2D != 0 && f0 & ffi::CHIP_FEATURES_PIPE_3D == 0 {
-            return Ok(Some((core, gpu)));
-        }
-        unsafe { (lib.etna_gpu_del)(gpu) };
     }
     Ok(None)
 }
@@ -92,11 +120,24 @@ fn render_nodes() -> Vec<PathBuf> {
     nodes.into_iter().map(|(_, p)| p).collect()
 }
 
+/// An etnaviv render node with a 2D-only core, from [`find_2d_device`].
+#[derive(Debug)]
+pub struct Core2d {
+    /// The open render node, for [`Device::new`].
+    pub fd: OwnedFd,
+    /// The render node's path.
+    pub path: PathBuf,
+    /// The core's `ETNA_GPU_MODEL`, e.g. `0x520`.
+    pub model: u32,
+    /// The core's `ETNA_GPU_REVISION`, e.g. `0x5341`.
+    pub revision: u32,
+}
+
 /// Find the first etnaviv render node with a 2D-only core.
 ///
 /// Returns `Ok(None)` when libdrm_etnaviv is missing or no node has such a core,
 /// and `Err` only for unexpected ioctl failures.
-pub fn find_2d_device() -> Result<Option<(OwnedFd, PathBuf)>, EtnaError> {
+pub fn find_2d_device() -> Result<Option<Core2d>, EtnaError> {
     let lib = match ffi::lib() {
         Ok(lib) => lib,
         Err(err) => {
@@ -123,12 +164,17 @@ pub fn find_2d_device() -> Result<Option<(OwnedFd, PathBuf)>, EtnaError> {
             return Err(EtnaError::Device("etna_device_new"));
         }
         let found = probe_core(lib, dev);
-        if let Ok(Some((_, gpu))) = found {
-            unsafe { (lib.etna_gpu_del)(gpu) };
+        if let Ok(Some(p)) = &found {
+            unsafe { (lib.etna_gpu_del)(p.gpu) };
         }
         unsafe { (lib.etna_device_del)(dev) };
-        if found?.is_some() {
-            return Ok(Some((fd, path)));
+        if let Some(p) = found? {
+            return Ok(Some(Core2d {
+                fd,
+                path,
+                model: p.model,
+                revision: p.revision,
+            }));
         }
     }
     Ok(None)
@@ -175,24 +221,13 @@ impl Device {
         if d.dev.is_null() {
             return Err(EtnaError::Device("etna_device_new"));
         }
-        let (core, gpu) = probe_core(lib, d.dev)?.ok_or(EtnaError::NoCore)?;
-        d.core = core;
-        d.gpu = gpu;
-        let param = |p| {
-            let mut v = 0u64;
-            // SAFETY: gpu is live.
-            match unsafe { (lib.etna_gpu_get_param)(gpu, p, &mut v) } {
-                0 => Ok(v),
-                _ => Err(EtnaError::Device("etna_gpu_get_param")),
-            }
-        };
-        d.model = param(ffi::ETNA_GPU_MODEL)? as u32;
-        d.revision = param(ffi::ETNA_GPU_REVISION)? as u32;
+        let p = probe_core(lib, d.dev)?.ok_or(EtnaError::NoCore)?;
+        (d.core, d.gpu, d.model, d.revision) = (p.core, p.gpu, p.model, p.revision);
         for (i, f) in d.features.iter_mut().enumerate() {
-            *f = param(ffi::ETNA_GPU_FEATURES_0 + i as i32)?;
+            *f = gpu_param(lib, d.gpu, ffi::ETNA_GPU_FEATURES_0 + i as i32)?;
         }
         // SAFETY: gpu is live.
-        d.pipe = unsafe { (lib.etna_pipe_new)(gpu, ffi::ETNA_PIPE_2D) };
+        d.pipe = unsafe { (lib.etna_pipe_new)(d.gpu, ffi::ETNA_PIPE_2D) };
         if d.pipe.is_null() {
             return Err(EtnaError::Device("etna_pipe_new"));
         }

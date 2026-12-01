@@ -48,7 +48,7 @@ mod regs;
 mod scratch;
 mod surface;
 
-pub use device::find_2d_device;
+pub use device::{Core2d, find_2d_device};
 pub use fence::SyncFileFence;
 
 use cmd::{Blend, CmdBuf, Rect, Tiling};
