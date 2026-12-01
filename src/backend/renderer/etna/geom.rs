@@ -177,7 +177,7 @@ fn trim_axis(x0: f64, w: f64, dst: i32, tex: i32) -> Option<(f64, f64, i32, i32)
     //   centre alone being >= 0 would not do.
     // - Far side: keep the pixels whose footprint starts inside the texture. One whose sample
     //   centre lies a little past the edge is drawn edge-clamped (the filter clamps to the
-    //   de-tile region, itself clamped to the texture), as phase 3 and GLES do.
+    //   de-tile region, itself clamped to the texture), as GLES does.
     let lo = (-x0 / step - TRIM_EPS).ceil().max(0.0);
     let hi = ((tex - x0) / step - TRIM_EPS).ceil().min(dst as f64);
     if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
@@ -1253,10 +1253,10 @@ mod tests {
 
     #[test]
     fn trim_to_texture_keeps_far_edge_pixels_on_the_texture() {
-        // phase-3 device case `filter_fade_blend_matches_model`: the src overhangs the 301x201
+        // The device test `filter_fade_blend_matches_model`: the src overhangs the 301x201
         // texture by 0.5 / 0.25 px (the last y sample centre, 201.14, is past the edge). Every
         // destination pixel starts on the texture, so nothing is trimmed: the last row and column
-        // draw edge-clamped, as in phase 3.
+        // draw edge-clamped.
         let src = (1.5, 2.25, 300.0, 200.0);
         assert_eq!(
             trim_to_texture(src, 135, 90, tex(301, 201)),

@@ -1,8 +1,8 @@
 //! Video-rasterizer (VR) filter blit: the bilinear kernel table and the 16.16 sampling maths.
 //! Pure Rust, no FFI.
 //!
-//! Ported from `g2d-probe/src/kernel.c` and `cs2d.c`, validated on the i.MX8MP's GC520L
-//! (phase 0, Q1–Q2). Only the one-pass, 3-tap filter is used: 1 and 9 taps hang the core.
+//! Only the one-pass, 3-tap filter is used: 1 and 9 taps hang the core (measured on the i.MX8MP
+//! GC520L, rev 0x5341).
 
 /// Kernel phases: row `r` is the sub-pixel offset `0.5 - r / 32`.
 pub(crate) const KERNEL_PHASES: usize = 17;
@@ -11,12 +11,11 @@ pub(crate) const KERNEL_TAPS: usize = 9;
 /// Words of a packed kernel table: two 1.14 coefficients per word.
 pub(crate) const KERNEL_DWORDS: usize = (KERNEL_PHASES * KERNEL_TAPS).div_ceil(2);
 
-/// The packed HORI/VERTI kernel table for a 3-tap bilinear filter, as `cs_load_kernel` loads it:
+/// The packed HORI/VERTI kernel table for a 3-tap bilinear filter, as the kernel registers take it:
 /// 17 phases × 9 slots of signed 1.14 fixed point, two per word (low half first). Row `r` is
 /// phase offset `0.5 - r/32` (armada `etnaviv_xv.c` layout), each row sums to `0x4000` with any
-/// rounding remainder on slot 4, and only slots 3–5 can be non-zero.
-///
-/// `filter_kernel_build(KERNEL_BILINEAR, 3, out)` from `g2d-probe/src/kernel.c`.
+/// rounding remainder on slot 4, and only slots 3–5 can be non-zero. Tap `idx` of a row sits at
+/// `x = idx - 4 + 0.5` relative to the row's offset, weighted by the bilinear (tent) function.
 pub(crate) fn bilinear_kernel_3tap() -> [u32; KERNEL_DWORDS] {
     const HALF: usize = 1; // 3 taps
     let mut vals = [0i16; KERNEL_DWORDS * 2];
@@ -64,8 +63,8 @@ pub(crate) struct VrAxis {
 ///
 /// The VR samples destination pixel `i` at `origin + i·step − 0.5`. Programming
 /// `origin = src_x0 + 0.5·step` gives GL's centre sampling `src_x0 + (i + 0.5)·step − 0.5`
-/// (phase 0, Q1: best shift 0 at scales 0.45–2, 1:1 bit-exact). Negative origins wrap, as the
-/// probe's `uint64_t` cast did.
+/// (measured on the i.MX8MP GC520L, rev 0x5341: no residual shift at scales 0.45–2, 1:1
+/// bit-exact). Negative origins wrap modulo 2^32, as the 32-bit register does.
 pub(crate) fn vr_axis(src_x0: f64, src_w: f64, dst_w: i32) -> VrAxis {
     let scale = src_w / dst_w as f64;
     VrAxis {
@@ -109,7 +108,7 @@ mod tests {
 
     #[test]
     fn kernel_half_row_splits_evenly() {
-        // Row 0: offset 0.5; kernel.c puts tap x = idx - 4 + 0.5, so slots 3 (x = -0.5) and
+        // Row 0: offset 0.5; tap idx sits at x = idx - 4 + 0.5, so slots 3 (x = -0.5) and
         // 4 (x = +0.5) get half each and slot 5 (x = 1.5) nothing.
         assert_eq!(
             row(&bilinear_kernel_3tap(), 0),
@@ -143,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn vr_axis_matches_phase0_convention() {
+    fn vr_axis_matches_hardware_convention() {
         assert_eq!(
             vr_axis(0.0, 100.0, 100),
             VrAxis {

@@ -198,7 +198,7 @@ pub(crate) fn validate_dmabuf(d: &Dmabuf) -> Result<(PixFormat, Tiling), EtnaErr
         return Err(EtnaError::BadLayout("not one plane"));
     }
     let tiling = tiling_of(modifier).ok_or(EtnaError::UnsupportedModifier(modifier.into()))?;
-    // Y-inverted (phase 4) and interlaced buffers would be drawn wrongly: reject them.
+    // Y-inverted and interlaced buffers would be drawn wrongly: reject them.
     if d.flags()
         .intersects(DmabufFlags::Y_INVERT | DmabufFlags::INTERLACED | DmabufFlags::BOTTOM_FIRST)
     {
@@ -272,7 +272,7 @@ fn validate_yuv(d: &Dmabuf, format: PixFormat) -> Result<(PixFormat, Tiling), Et
 }
 
 /// The `(offset, stride)` alignment the video rasterizer needs for DRM plane `plane` of a YUV
-/// `format`, measured on the Comet's GC520L (phase 5): a planar Y plane starts 64-byte aligned
+/// `format`, measured on the i.MX8MP GC520L (rev 0x5341): a planar Y plane starts 64-byte aligned
 /// with an 8-aligned stride; NV12's UV plane is 8-aligned in both; I420/YV12 chroma planes start
 /// 8-byte aligned (any 4-aligned stride). Packed 4:2:2 needs only the general 4. Anything less
 /// draws wrong pixels (no hang). BOs are page aligned, so plane offsets stand for addresses.
@@ -897,7 +897,7 @@ mod tests {
         assert!(validate_dmabuf(&argb(SUPER)).is_ok());
     }
 
-    // --- YUV (phase 5) -----------------------------------------------------------------------
+    // --- YUV -----------------------------------------------------------------------------------
 
     /// A `w`×`h` dmabuf with one `(offset, stride)` per plane, every plane in one memfd.
     fn yuv_buf(fourcc: Fourcc, modifier: Modifier, w: i32, h: i32, planes: &[(u32, u32)]) -> Dmabuf {
@@ -1056,7 +1056,7 @@ mod tests {
         assert_eq!(PixFormat::ALL.len(), 2);
     }
 
-    /// The planar layout alignments measured on the Comet (phase 5 Task 2, device probe): the Y
+    /// The planar layout alignments measured on the i.MX8MP GC520L (rev 0x5341): the Y
     /// plane starts 64-byte aligned with an 8-aligned stride, NV12's UV plane is 8-aligned in
     /// offset and stride, I420/YV12 chroma planes 8-aligned in offset (stride 4 suffices);
     /// packed 4:2:2 needs only 4. Every rejected layout here drew wrong pixels (no hang).

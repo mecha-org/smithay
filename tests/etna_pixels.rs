@@ -1,5 +1,18 @@
-//! Device tests for the etnaviv 2D renderer. They run on the Comet through
-//! `bench/g2d/run-etna-tests.sh` and skip on machines without a 2D core.
+//! Device tests for the etnaviv 2D renderer.
+//!
+//! They need the `renderer_etna` and `renderer_test` features (most also need `backend_gbm`,
+//! `renderer_gl` and `wayland_frontend`) and a machine with an etnaviv 2D core and
+//! libdrm_etnaviv; elsewhere every test prints `SKIP` and passes. To run them, cross-build the
+//! test binary for the device and run it there one test at a time, e.g.:
+//!
+//! ```text
+//! cargo test --test etna_pixels --no-default-features --target aarch64-unknown-linux-gnu \
+//!     --features renderer_etna,renderer_test,wayland_frontend,renderer_gl,backend_gbm --no-run
+//! # copy the printed binary to the device, then:
+//! ./etna_pixels --test-threads=1
+//! ```
+//!
+//! The expected values were measured on the i.MX8MP GC520L (rev 0x5341).
 #![cfg(all(feature = "renderer_etna", feature = "renderer_test"))]
 
 mod etna_util;
@@ -118,7 +131,7 @@ mod gbm {
         let Some(mut r) = etna_util::renderer() else {
             return skip();
         };
-        // NV12 is importable since phase 5; P010 (10-bit) is not. Describe an ARGB allocation
+        // NV12 is importable; P010 (10-bit) is not. Describe an ARGB allocation
         // as P010.
         let argb = etna_util::gbm_dmabuf(Fourcc::Argb8888, 64, 64).unwrap();
         let fd = Arc::new(argb.handles().next().unwrap().try_clone_to_owned().unwrap());
@@ -2198,7 +2211,7 @@ mod transforms {
     const BG: u32 = 0xff20_3040;
     /// A 1:1 scene against GLES: within 1 everywhere except the framebuffer rect `fade` of a
     /// fade blend (global alpha < 1), where it is 2. Fades differ by 2 already untransformed
-    /// (Normal/Normal, measured on the Comet: the GC520L's blend rounding, phase 0 Q5's ±2).
+    /// (Normal/Normal: the GC520L's blend rounding differs by up to ±2, measured on rev 0x5341).
     #[track_caller]
     fn assert_gles_1to1(got: &Img, want: &Img, fade: (i32, i32, i32, i32), what: &str) {
         etna_util::assert_close_where(got, want, 1, what, |x, y| !inside(x, y, fade));
@@ -2651,7 +2664,7 @@ mod transforms {
     }
 }
 
-// --- YUV textures (phase 5): always drawn through the filter blit -----------------------------
+// --- YUV textures: always drawn through the filter blit -------------------------------------
 
 #[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
 mod yuv {
@@ -2709,7 +2722,7 @@ mod yuv {
         (0.0, 0.0, l.w as f64, l.h as f64)
     }
 
-    /// A YUV dmabuf of layout `l` holding the probe pattern with `seed`.
+    /// A YUV dmabuf of layout `l` holding the test pattern with `seed`.
     fn source(l: &YuvLayout, seed: u32) -> Dmabuf {
         let d = etna_util::yuv_dmabuf(l).unwrap_or_else(|e| panic!("{l:?}: {e}"));
         etna_util::write_yuv(&d, l, seed);
@@ -2739,7 +2752,7 @@ mod yuv {
         eprintln!("{tag} {what}: {msg}");
     }
 
-    /// Draw all of `l` (probe pattern, `seed`) 1:1 at `at` onto a `mode` target and check it
+    /// Draw all of `l` (test pattern, `seed`) 1:1 at `at` onto a `mode` target and check it
     /// bit-exact (alpha 0xff included) against the CPU model, nothing written around it.
     #[track_caller]
     fn assert_1to1(
@@ -2887,7 +2900,7 @@ mod yuv {
         assert_close(&b, &a, 0, "two BOs vs one");
     }
 
-    /// NV12 3840 wide (above phase 0's 2400), 1:1 into a 3840x32 target: bit-exact.
+    /// NV12 3840 wide, 1:1 into a 3840x32 target: bit-exact.
     #[test]
     fn yuv_wide_source() {
         let Some(mut r) = etna_util::renderer() else {
@@ -3047,8 +3060,8 @@ mod yuv {
     /// The etna side is checked against the CPU model in any case. GLES is a reference only
     /// where it can import the buffer and itself meets the same bar against the CPU model;
     /// otherwise the reason is printed and only the etna side is checked. (Measured on the
-    /// Comet: Mesa's GLES draws NV12 wrong, even a uniform colour, while its YUV420 is within 1
-    /// of the BT.601 model.)
+    /// i.MX8MP with Mesa's GLES driver: it draws NV12 wrong, even a uniform colour, while its
+    /// YUV420 is within 1 of the BT.601 model.)
     #[test]
     fn yuv_matches_gles() {
         let Some(mut r) = etna_util::renderer() else {
@@ -3121,12 +3134,12 @@ mod yuv {
                 compared += 1;
             }
         }
-        // GLES is a usable reference for YUV420 on the Comet: at least those draws compared.
+        // GLES is a usable reference for YUV420 on the i.MX8MP: at least those draws compared.
         assert!(compared >= 2, "only {compared} draws compared against GLES");
     }
 }
 
-// --- Coverage owed before the 2D renderer becomes the default (phase 5) ------------------------
+// --- Filter paths and capture primitives ------------------------------------------------------
 // Chained, XRGB, tiled-fade, mixed copy/blend and transformed filter paths, and the capture
 // primitives (`Offscreen`, `Blit`, `ExportMem`) in both target formats.
 

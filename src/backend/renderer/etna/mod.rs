@@ -256,7 +256,7 @@ impl EtnaFrame<'_, '_> {
         let dst = scratch.desc(&mut self.cmd);
         let from = surface.desc(&mut self.cmd);
         self.cmd.blit(&dst, &from, Blend::Copy, &[(region, local)]);
-        // The VR reads what the blit wrote: stall as cs2d does between them.
+        // The VR reads what the blit wrote: a full stall barrier between them.
         self.cmd.barrier();
         let src = (src.0 - region.x as f64, src.1 - region.y as f64, src.2, src.3);
         Ok((scratch, src, local))

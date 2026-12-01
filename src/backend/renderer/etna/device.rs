@@ -70,7 +70,7 @@ fn gpu_param(lib: &Lib, gpu: *mut ffi::etna_gpu, param: i32) -> Result<u64, Etna
     }
 }
 
-/// First core of `dev` with the 2D pipe and without the 3D pipe; the same rule as g2d-probe `g2d_open`.
+/// First core of `dev` with the 2D pipe and without the 3D pipe.
 /// Returns the core index, its `etna_gpu` (which the caller owns), model and revision.
 fn probe_core(lib: &Lib, dev: *mut ffi::etna_device) -> Result<Option<Probed>, EtnaError> {
     for core in 0..MAX_CORES {

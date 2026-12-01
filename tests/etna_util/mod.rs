@@ -74,7 +74,7 @@ pub fn gbm_dmabuf(
     b.build().ok_or_else(|| "no planes".to_string())
 }
 
-// --- CPU references (ported from g2d-probe/src/img.c) ------------------------------------------
+// --- CPU references -----------------------------------------------------------------------------
 
 /// `ref_over_premul`: premultiplied OVER of `src` scaled by `global_alpha / 255` onto `dst`,
 /// per channel, rounded.
@@ -593,7 +593,6 @@ pub fn ceil_div(a: i32, b: i32) -> i32 {
 /// Positions of `n` destination samples along one axis, as the video rasterizer computes them:
 /// 16.16 `pos = origin + i·step − 0x8000` (with `origin`/`step` as `CmdBuf::filter` programs
 /// them), integer index `pos >> 16` and the phase truncated to its top 5 fraction bits.
-/// `hw_positions` in `g2d-probe/src/img.c`.
 fn hw_positions(x0: f64, w: f64, n: i32) -> Vec<(i32, f64)> {
     let step = (w * 65536.0 / n as f64).round() as i64;
     let origin = ((x0 + 0.5 * w / n as f64) * 65536.0).round() as i64;
@@ -618,9 +617,9 @@ fn lerp_px(a: u32, b: u32, f: f64) -> u32 {
 /// `ref_scale_bilinear_hw`: what the GC520L's one-pass 3-tap bilinear filter blit writes when
 /// `src_rect` (fractional, in source pixels) of `src` is scaled to `dst_w`×`dst_h`, with reads
 /// clamped to the whole `src` (`VR_SOURCE_IMAGE` = the surface). Vertical pass first, into an
-/// 8-bit intermediate row, then horizontal. Ported exactly from `g2d-probe/src/img.c`, which
-/// phase 0 matched on hardware within 2–3 levels. For an XRGB source, pass the image with its
-/// alpha already forced to 0xff (as the probe's `src_px` does).
+/// 8-bit intermediate row, then horizontal. This model matches the hardware within 2–3 levels
+/// (measured on the i.MX8MP GC520L, rev 0x5341). For an XRGB source, pass the image with its
+/// alpha already forced to 0xff.
 pub fn ref_scale_bilinear_hw(src: &Img, src_rect: (f64, f64, f64, f64), dst_w: i32, dst_h: i32) -> Img {
     let (sx, sy, sw, sh) = src_rect;
     let (w, h) = (src.w as i32, src.h as i32);
@@ -662,7 +661,7 @@ pub fn opaque(img: &Img) -> Img {
     }
 }
 
-// --- YUV dmabufs (ported from g2d-probe/src/img.c) ---------------------------------------------
+// --- YUV dmabufs -------------------------------------------------------------------------------
 
 /// The plane layout of a LINEAR YUV dmabuf: per DRM plane its stride and offset (unused planes
 /// 0). With `separate_bos` every plane lives in its own buffer (its offset into that buffer);
@@ -683,8 +682,8 @@ fn align(v: u32, a: u32) -> u32 {
 
 impl YuvLayout {
     /// The minimal strides the 2D core accepts (4-aligned; planar Y and NV12 UV strides
-    /// 8-aligned, as measured on the Comet), the planes contiguous in one buffer (chroma planes
-    /// starting 8-aligned).
+    /// 8-aligned, as measured on the i.MX8MP GC520L), the planes contiguous in one buffer
+    /// (chroma planes starting 8-aligned).
     pub fn packed(fourcc: smithay::backend::allocator::Fourcc, w: u32, h: u32) -> YuvLayout {
         use smithay::backend::allocator::Fourcc;
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
@@ -806,8 +805,7 @@ fn is_packed(fourcc: smithay::backend::allocator::Fourcc) -> bool {
 
 impl YuvSamples {
     /// `f(x, y) -> (Y, U, V)`; chroma sample `(cx, cy)` takes U from `f` at its first covered
-    /// pixel and V likewise, except packed 4:2:2, whose V comes from the pair's second pixel (as
-    /// `image_fill_pattern` writes YUYV).
+    /// pixel and V likewise, except packed 4:2:2, whose V comes from the pair's second pixel.
     fn new(l: &YuvLayout, f: impl Fn(usize, usize) -> (u8, u8, u8)) -> YuvSamples {
         let (w, h) = (l.w as usize, l.h as usize);
         let packed = is_packed(l.fourcc);
@@ -872,9 +870,9 @@ fn yuv_pattern_at(x: usize, y: usize, w: usize, h: usize, seed: u32) -> (u8, u8,
     (yy as u8, u as u8, v as u8)
 }
 
-/// The probe pattern of layout `l` with `seed`, with one change: V is moved 64 away from U
-/// wherever they would be equal. U and V then differ at every sample, so a U/V plane swap
-/// (YVU420 read as YUV420) changes every pixel.
+/// The test pattern ([`yuv_pattern_at`]) of layout `l` with `seed`, with one change: V is moved
+/// 64 away from U wherever they would be equal. U and V then differ at every sample, so a U/V
+/// plane swap (YVU420 read as YUV420) changes every pixel.
 pub fn yuv_pattern(l: &YuvLayout, seed: u32) -> YuvSamples {
     let (w, h) = (l.w as usize, l.h as usize);
     let mut s = YuvSamples::new(l, |x, y| yuv_pattern_at(x, y, w, h, seed));
@@ -987,14 +985,13 @@ pub fn write_samples(d: &smithay::backend::allocator::dmabuf::Dmabuf, l: &YuvLay
     }
 }
 
-/// Write the probe pattern (`image_fill_pattern` of a YUV image, see [`yuv_pattern`]) with
-/// `seed` into `d`, laid out as `l`.
+/// Write the test pattern ([`yuv_pattern`]) with `seed` into `d`, laid out as `l`.
 #[cfg(feature = "backend_gbm")]
 pub fn write_yuv(d: &smithay::backend::allocator::dmabuf::Dmabuf, l: &YuvLayout, seed: u32) {
     write_samples(d, l, &yuv_pattern(l, seed));
 }
 
-/// `ref_yuv_image_to_xrgb` of the probe pattern: BT.601 limited, nearest chroma.
+/// The test pattern converted to XRGB: BT.601 limited, nearest chroma.
 pub fn ref_yuv(l: &YuvLayout, seed: u32) -> Img {
     yuv_pattern(l, seed).to_xrgb()
 }

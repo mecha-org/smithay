@@ -1,8 +1,8 @@
 //! Command buffer: 2D-pipe words, BO relocations and op boundaries. Pure Rust, no FFI.
 //!
-//! Register programming follows `g2d-probe/src/cs2d.c`, which was validated on the i.MX8MP's
-//! GC520L. 2D state persists across submits and processes, so every op re-emits its full state:
-//! destination block, source block, blend block, draws, then a PE2D cache flush.
+//! The register programming was validated on the i.MX8MP GC520L (rev 0x5341). 2D state persists
+//! across submits and processes, so every op re-emits its full state: destination block, source
+//! block, blend block, draws, then a PE2D cache flush.
 
 use std::{ops::Range, sync::Arc};
 
@@ -24,7 +24,8 @@ const DRAW_2D_MAX: usize = 256;
 /// Most rectangles (or blit pairs, or stretch clips) per op, so that one op stays far below a
 /// command stream; a longer list becomes several ops, each re-emitting its full state.
 const OP_RECTS_MAX: usize = 1024;
-/// `TILE_CONFIG.SUPERTILE_VERSION` that reads Mesa's super-tiled layout (phase 0, Q3).
+/// `TILE_CONFIG.SUPERTILE_VERSION` that reads Mesa's super-tiled layout (measured on the i.MX8MP
+/// GC520L, rev 0x5341).
 const SUPERTILE_VERSION: u32 = 2;
 
 /// Index into [`CmdBuf::bos`].
@@ -147,8 +148,8 @@ impl SurfDesc {
 /// `PE_CONTROL` of an op reading a YUV source: YUV→RGB, BT.601 limited range (GLES's default).
 const YUV_TO_RGB_601: u32 = VIVS_DE_PE_CONTROL_YUVRGB_ENABLE | VIVS_DE_PE_CONTROL_YUV_601;
 
-/// `BIT_BLT` and `STRETCH_BLT` never read a YUV source (phase 5: the CSC was proven through the
-/// filter blit only). A YUV source there is a caller bug: refused, with a `debug_assert!`.
+/// `BIT_BLT` and `STRETCH_BLT` never read a YUV source (the colour conversion is validated
+/// through the filter blit only). A YUV source there is a caller bug: refused, with a `debug_assert!`.
 fn refuse_yuv(op: &str, src: &SurfDesc) -> bool {
     let yuv = src.is_yuv();
     debug_assert!(!yuv, "{op} from a YUV source; use the filter blit");
@@ -273,8 +274,8 @@ impl CmdBuf {
     /// writing only inside `clips` (each clipped to `dst_rect` and `dst`).
     ///
     /// Destination pixel `dst_rect.x + i` samples source pixel
-    /// `src_rect.x + i * (src_rect.w - 1) / (dst_rect.w - 1)` (endpoint to endpoint, as in
-    /// cs2d), likewise for y. Where `dst_rect` sticks out of the top or left of `dst`, the draw
+    /// `src_rect.x + i * (src_rect.w - 1) / (dst_rect.w - 1)` (endpoint to endpoint), likewise
+    /// for y. Where `dst_rect` sticks out of the top or left of `dst`, the draw
     /// starts at the edge and the source origin moves on by the skipped pixels, rounded down to
     /// a whole source pixel.
     #[allow(clippy::too_many_arguments)]
@@ -345,13 +346,14 @@ impl CmdBuf {
     /// clamp to `src_bounds` (`VR_SOURCE_IMAGE`, normally the whole source surface, never past
     /// it).
     ///
-    /// Phase 0 (Q2, Q3): only 3 taps (1 and 9 hang the core), and never from a tiled or
-    /// super-tiled source (that MMU-faults the core): such a call is a bug and emits nothing.
-    /// Each op ends with cs2d's full stall barrier ([`Self::finish_vr_op`]).
+    /// Hardware limits, measured on the i.MX8MP GC520L (rev 0x5341): only 3 taps (1 and 9 hang
+    /// the core), and never from a tiled or super-tiled source (that MMU-faults the core): such
+    /// a call is a bug and emits nothing. Each op ends with a full stall barrier
+    /// ([`Self::finish_vr_op`]).
     ///
-    /// A YUV `src` (phase 5) is converted to RGB on the way (`PE_CONTROL.YUVRGB`, BT.601 limited
-    /// range) and blended as XRGB; its U/V planes are programmed with the source.
-    /// After `cs_filter_blit_windows`' one-pass branch in cs2d.
+    /// A YUV `src` is converted to RGB on the way (`PE_CONTROL.YUVRGB`, BT.601 limited range)
+    /// and blended as XRGB; its U/V planes are programmed with the source. One pass per target
+    /// window (`ONE_PASS_FILTER_BLT`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn filter(
         &mut self,
@@ -411,7 +413,7 @@ impl CmdBuf {
             self.load_state(VIVS_DE_VERTI_FILTER_KERNEL(0), &kernel);
             self.dst_block(dst, VIVS_DE_DEST_CONFIG_COMMAND_ONE_PASS_FILTER_BLT);
             self.vr_src_block(src);
-            // After the dst block's reset to 0: YUV→RGB for a YUV source (cs2d `pe_final`).
+            // After the dst block's reset to 0: YUV→RGB for a YUV source.
             if src.is_yuv() {
                 self.state(VIVS_DE_PE_CONTROL, YUV_TO_RGB_601);
             }
@@ -429,7 +431,7 @@ impl CmdBuf {
                 VIVS_DE_VR_SOURCE_IMAGE_HIGH_RIGHT(r) | VIVS_DE_VR_SOURCE_IMAGE_HIGH_BOTTOM(b),
             );
             for w in chunk {
-                // Windows lie inside dst_rect, so the offsets are >= 0; 16.16 wraps like cs2d's.
+                // Windows lie inside dst_rect, so the offsets are >= 0; 16.16 wraps mod 2^32.
                 let ox = h
                     .origin
                     .wrapping_add(((w.x - dst_rect.x) as u32).wrapping_mul(h.step));
@@ -451,7 +453,7 @@ impl CmdBuf {
     /// clipped, since a clipped rotated pair would need its source moved by the transform.
     /// `Transform::Normal` emits exactly what [`Self::blit`] emits.
     ///
-    /// Programming (found on the Comet's GC520L, phase 4): a BIT_BLT with `ROT_ANGLE.SRC` and
+    /// Programming, measured on the i.MX8MP GC520L (rev 0x5341): a BIT_BLT with `ROT_ANGLE.SRC` and
     /// `ROT_ANGLE.SRC_MIRROR`, `*_ROTATION_CONFIG.ROTATION` disabled and the rotation width/height
     /// the surface size. The core reads the source as if the whole surface were first rotated by
     /// `SRC` (`ROT90` is smithay's `_270`, `ROT270` its `_90`), takes the `SRC_SIZE` rect at
@@ -459,8 +461,8 @@ impl CmdBuf {
     /// is a rotation `r` then a mirror: `SRC_ORIGIN = r.transform_rect_in(s, &src.size).loc`,
     /// `SRC_SIZE = d.size`.
     ///
-    /// Every non-`Normal` op ends with cs2d's full barrier (the next op changes the rotation
-    /// state), and has one between consecutive pairs: measured on the Comet, a rotated BIT_BLT
+    /// Every non-`Normal` op ends with a full stall barrier (the next op changes the rotation
+    /// state), and has one between consecutive pairs: on the GC520L, a rotated BIT_BLT
     /// pair drawn right after another without a stall reads one source row too many and writes
     /// it one column outside its DRAW_2D rect. Weston MR !1622 saw artefacts between mirrored
     /// rects too. Each pair's draw also runs under a clip equal to its dst rect.
@@ -522,9 +524,8 @@ impl CmdBuf {
         }
     }
 
-    /// cs2d's full `cs_barrier` as an op of its own: everything before it has written memory
-    /// before anything after it runs. Between a de-tile blit and the filter op reading its target,
-    /// as phase 0's probes ran them.
+    /// A full stall barrier as an op of its own: everything before it has written memory before
+    /// anything after it runs. Between a de-tile blit and the filter op reading its target.
     pub(crate) fn barrier(&mut self) {
         self.finish_vr_op();
     }
@@ -575,7 +576,7 @@ impl CmdBuf {
         }
     }
 
-    // --- blocks, after cs2d.c ---------------------------------------------------------------
+    // --- register blocks -------------------------------------------------------------------
 
     /// One register write.
     fn state(&mut self, addr: u32, value: u32) {
@@ -594,7 +595,7 @@ impl CmdBuf {
         });
     }
 
-    /// cs_clip: writes are limited to `c` (bottom-right exclusive).
+    /// Clip: writes are limited to `c` (bottom-right exclusive).
     fn clip(&mut self, c: &Rect) {
         let (x, y, x2, y2) = (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32);
         self.state(
@@ -607,7 +608,7 @@ impl CmdBuf {
         );
     }
 
-    /// cs_dst: ROP, PE, tiling, rotation and full-target clip state, then the target itself.
+    /// Destination block: ROP, PE, tiling, rotation and full-target clip state, then the target itself.
     /// No rotation or mirror: `ROT_ANGLE` = 0 writes every field (no mask bit set).
     fn dst_block(&mut self, dst: &SurfDesc, command: u32) {
         self.dst_block_rot(dst, command, 0);
@@ -632,7 +633,7 @@ impl CmdBuf {
         self.state(VIVS_DE_PE_DITHER_HIGH, 0xffff_ffff);
         self.state(VIVS_DE_CONFIG, 0);
         self.state(VIVS_DE_SRC_ORIGIN_FRACTION, 0);
-        // The super-tile layout Mesa writes (phase 0, Q3).
+        // The super-tile layout Mesa writes.
         self.state(
             VIVS_DE_TILE_CONFIG,
             VIVS_DE_TILE_CONFIG_SUPERTILE_VERSION(SUPERTILE_VERSION),
@@ -659,7 +660,7 @@ impl CmdBuf {
         self.state(VIVS_DE_ROT_ANGLE, rot_angle);
     }
 
-    /// cs_src without the origin and size (see [`Self::src_rect`]).
+    /// Source block without the origin and size (see [`Self::src_rect`]).
     fn src_block(&mut self, src: &SurfDesc) {
         debug_assert!(src.stride.is_multiple_of(4) && src.offset.is_multiple_of(4));
         debug_assert!(
@@ -695,7 +696,7 @@ impl CmdBuf {
         self.state(VIVS_DE_SRC_EX_CONFIG, super_tiled);
     }
 
-    /// cs2d `vr_src`: the VR reads address, stride and config only (not `SRC_ORIGIN`/`SIZE`,
+    /// The VR source: the VR reads address, stride and config only (not `SRC_ORIGIN`/`SIZE`,
     /// which it replaces with its own registers), plus a planar YUV source's U and V planes.
     /// LINEAR only (see [`Self::filter`]).
     fn vr_src_block(&mut self, src: &SurfDesc) {
@@ -742,7 +743,7 @@ impl CmdBuf {
         }
     }
 
-    /// cs2d `vr_kick`: one VR draw of target window `w`, its first pixel sampling `(ox, oy)`.
+    /// One VR draw of target window `w`, its first pixel sampling `(ox, oy)`.
     fn vr_kick(&mut self, ox: u32, oy: u32, w: &Rect) {
         debug_assert!(!w.is_empty() && w.x >= 0 && w.y >= 0);
         let (x, y, x2, y2) = (w.x as u32, w.y as u32, (w.x + w.w) as u32, (w.y + w.h) as u32);
@@ -769,9 +770,10 @@ impl CmdBuf {
         self.state(VIVS_DE_SRC_SIZE, VIVS_DE_SRC_SIZE_X(w) | VIVS_DE_SRC_SIZE_Y(h));
     }
 
-    /// cs_blend: every blend and colour-multiply register, every op. The colour-multiply stage
+    /// Every blend and colour-multiply register, every op. The colour-multiply stage
     /// runs even with blending off and 2D state persists across submits, so `Copy` resets it or
-    /// a previous op's global premultiply would scale this copy (phase 0, `copy_after_ga64`).
+    /// a previous op's global premultiply would scale this copy (measured on the i.MX8MP GC520L,
+    /// rev 0x5341).
     fn blend_block(&mut self, blend: Blend, src_alpha: bool) {
         let (control, global, modes, multiply) = match blend {
             Blend::Copy => (
@@ -820,7 +822,7 @@ impl CmdBuf {
         self.state(VIVS_DE_COLOR_MULTIPLY_MODES, multiply);
     }
 
-    /// cs_draw_rects: `DRAW_2D` commands of at most 256 rects. The rects must be non-empty and
+    /// `DRAW_2D` commands of at most 256 rects. The rects must be non-empty and
     /// inside the target.
     fn draw_rects(&mut self, rects: &[Rect]) {
         for chunk in rects.chunks(DRAW_2D_MAX) {
@@ -839,25 +841,26 @@ impl CmdBuf {
         }
     }
 
-    /// End an op: flush the PE2D cache, mark the boundary. No barrier (phase 0, Q4).
+    /// End an op: flush the PE2D cache, mark the boundary. No barrier: consecutive DRAW_2D ops
+    /// need none (measured on the i.MX8MP GC520L, rev 0x5341).
     fn finish_op(&mut self) {
         self.state(VIVS_GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_PE2D);
         self.end_op();
     }
 
-    /// End a video-rasterizer op with cs2d's full `cs_barrier`: three writes to state 0x4, the
-    /// PE2D flush, then SEMAPHORE and STALL FE→PE, and mark the boundary. Every VR pass phase 0
-    /// ran on hardware had this stall after it (`vr_pass`); Q4's no-barrier result covered only
-    /// DRAW_2D chains, not a VR kick followed by the next op's state loads.
+    /// End a video-rasterizer op with a full stall barrier: three writes to state 0x4, the
+    /// PE2D flush, then SEMAPHORE and STALL FE→PE, and mark the boundary. Every VR pass validated
+    /// on hardware had this stall after it; the no-barrier result for DRAW_2D chains does not
+    /// cover a VR kick followed by the next op's state loads.
     fn finish_vr_op(&mut self) {
         self.stall_barrier();
         self.end_op();
     }
 
-    /// cs2d's `cs_barrier` inside an op: three writes to state 0x4, the PE2D flush, then
+    /// A full stall barrier inside an op: three writes to state 0x4, the PE2D flush, then
     /// SEMAPHORE and STALL FE→PE.
     fn stall_barrier(&mut self) {
-        // Weston MR !1622 / the spike: writes to state 0x4 before the flush.
+        // As Weston MR !1622 does: writes to state 0x4 before the flush.
         for _ in 0..3 {
             self.state(1 << 2, 0);
         }
@@ -888,7 +891,7 @@ fn hw_rotation(t: Transform) -> (Transform, u32, u32) {
     }
 }
 
-/// 16.16 source step per destination pixel, endpoint to endpoint (spike / Weston MR convention).
+/// 16.16 source step per destination pixel, endpoint to endpoint (Weston MR !1622's convention).
 /// 0 when either side is a single pixel: every destination pixel samples the first source pixel.
 fn stretch_factor(src: i32, dst: i32) -> u32 {
     if dst <= 1 || src <= 1 {
@@ -1893,9 +1896,9 @@ mod tests {
         );
     }
 
-    /// cs2d `cs_barrier` as words: three writes to state 0x4, the PE2D flush, SEMAPHORE FE→PE
+    /// The full stall barrier as words: three writes to state 0x4, the PE2D flush, SEMAPHORE FE→PE
     /// and STALL FE→PE.
-    fn cs2d_barrier_words() -> Vec<u32> {
+    fn stall_barrier_words() -> Vec<u32> {
         let ls = |addr: u32| {
             VIV_FE_LOAD_STATE_HEADER_OP_LOAD_STATE
                 | VIV_FE_LOAD_STATE_HEADER_COUNT(1)
@@ -1920,7 +1923,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_op_ends_with_cs2d_barrier() {
+    fn filter_op_ends_with_stall_barrier() {
         let mut c = CmdBuf::new_for_test();
         let s = src(Tiling::Linear);
         let w = [Rect::new(0, 0, 48, 48)];
@@ -1945,7 +1948,7 @@ mod tests {
         );
         c.clear(&dst(), 0, &[R]);
         assert_eq!(c.op_ends.len(), 4);
-        let barrier = cs2d_barrier_words();
+        let barrier = stall_barrier_words();
         for op in [0, 2] {
             let r = op_range(&c, op);
             assert!(c.words[r.clone()].ends_with(&barrier), "filter op {op}");
@@ -2108,7 +2111,7 @@ mod tests {
             0
         );
         assert_eq!(draw_counts(&cmds), vec![1]);
-        assert!(c.words.ends_with(&cs2d_barrier_words()));
+        assert!(c.words.ends_with(&stall_barrier_words()));
         assert_eq!(stalls(&cmds), 1);
     }
 
@@ -2138,14 +2141,14 @@ mod tests {
             })
             .collect();
         assert_eq!(seq, vec!['d', 's', 'd', 's', 'd', 's']);
-        assert!(c.words.ends_with(&cs2d_barrier_words()));
+        assert!(c.words.ends_with(&stall_barrier_words()));
         let rot = writes(&cmds, VIVS_DE_ROT_ANGLE);
         assert_eq!(
             *rot.last().unwrap(),
             VIVS_DE_ROT_ANGLE_SRC(DE_ROT_MODE_ROT0) | VIVS_DE_ROT_ANGLE_SRC_MIRROR(DE_MIRROR_MODE_MIRROR_X)
         );
         // Unmirrored rotations need one between pairs as well (a rotated BIT_BLT overruns its
-        // rect otherwise, measured on the Comet).
+        // rect otherwise, measured on the GC520L).
         let mut c = CmdBuf::new_for_test();
         let pairs: Vec<(Rect, Rect)> = [
             Rect::new(0, 0, 10, 10),
@@ -2338,7 +2341,7 @@ mod tests {
         assert!(!c.is_empty());
     }
 
-    // --- YUV sources (phase 5) ------------------------------------------------------------------
+    // --- YUV sources ----------------------------------------------------------------------------
 
     const YUV_CSC: u32 = VIVS_DE_PE_CONTROL_YUVRGB_ENABLE | VIVS_DE_PE_CONTROL_YUV_601;
 
