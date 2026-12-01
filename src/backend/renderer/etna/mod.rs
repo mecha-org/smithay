@@ -560,10 +560,10 @@ impl Frame for EtnaFrame<'_, '_> {
 
 impl Drop for EtnaFrame<'_, '_> {
     fn drop(&mut self) {
-        if !self.finished
-            && let Err(err) = self.submit()
-        {
-            warn!(?err, "etna: submitting a dropped frame failed");
+        if !self.finished {
+            if let Err(err) = self.submit() {
+                warn!(?err, "etna: submitting a dropped frame failed");
+            }
         }
     }
 }

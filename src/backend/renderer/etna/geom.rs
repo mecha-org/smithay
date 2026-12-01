@@ -429,13 +429,14 @@ fn axis_candidates(src_len: f64, dst_len: i32, chain: &[i32], n: usize) -> Vec<V
     early.resize(n, dst_len);
     out.push(early);
     let whole = src_len.round().max(1.0);
-    if whole <= i32::MAX as f64
-        && let Some(tail) = chain_axis(whole, dst_len)
-        && tail.len() <= n
-    {
-        let mut late = vec![whole as i32; n - tail.len()];
-        late.extend(tail);
-        out.push(late);
+    if whole <= i32::MAX as f64 {
+        if let Some(tail) = chain_axis(whole, dst_len) {
+            if tail.len() <= n {
+                let mut late = vec![whole as i32; n - tail.len()];
+                late.extend(tail);
+                out.push(late);
+            }
+        }
     }
     out
 }
