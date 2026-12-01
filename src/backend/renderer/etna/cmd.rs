@@ -1257,6 +1257,80 @@ mod tests {
     }
 
     #[test]
+    fn chunking_over_1024_rects() {
+        use super::super::device::STREAM_WORDS;
+        const N: usize = 2500;
+        let at = |k: usize, w: usize, h: usize| Rect::new((k % w) as i32, (k / w % h) as i32, 1, 1);
+        let (d, s) = (dst(), src(Tiling::Linear));
+        // Rects drawn (DRAW_2D rects, or VR kicks for the filter) in each op of `c`.
+        let per_op = |c: &CmdBuf, vr: bool| -> Vec<usize> {
+            (0..c.op_ends.len())
+                .map(|op| {
+                    let cmds = decode_op(c, op);
+                    if vr {
+                        kicks(&cmds).len()
+                    } else {
+                        draw_counts(&cmds).iter().sum()
+                    }
+                })
+                .collect()
+        };
+        let rects = |w, h| (0..N).map(|k| at(k, w, h)).collect::<Vec<_>>();
+        let (fills, clips, windows) = (rects(100, 80), rects(60, 60), rects(32, 32));
+        let pairs: Vec<(Rect, Rect)> = rects(64, 64).into_iter().map(|r| (r, r)).collect();
+        type Call<'a> = (&'a str, bool, Box<dyn Fn(&mut CmdBuf) + 'a>);
+        let calls: [Call<'_>; 5] = [
+            ("clear", false, Box::new(|c| c.clear(&d, 0xff00_00ff, &fills))),
+            (
+                "blit",
+                false,
+                Box::new(|c| c.blit(&d, &s, Blend::Over { global_alpha: 200 }, &pairs)),
+            ),
+            (
+                "stretch",
+                false,
+                Box::new(|c| {
+                    let (sr, dr) = (Rect::new(0, 0, 10, 10), Rect::new(0, 0, 60, 60));
+                    c.stretch(&d, &s, Blend::Copy, sr, dr, &clips)
+                }),
+            ),
+            (
+                "filter",
+                true,
+                Box::new(|c| {
+                    c.filter(
+                        &d,
+                        &s,
+                        Blend::Copy,
+                        (0.0, 0.0, 64.0, 64.0),
+                        Rect::new(0, 0, 32, 32),
+                        s.bounds(),
+                        &windows,
+                    )
+                }),
+            ),
+            (
+                "blit_transformed",
+                false,
+                Box::new(|c| c.blit_transformed(&d, &s, Blend::Copy, Transform::_90, &pairs)),
+            ),
+        ];
+        let limit = STREAM_WORDS as usize - 64;
+        for (name, vr, call) in &calls {
+            let mut c = CmdBuf::new_for_test();
+            call(&mut c);
+            assert_eq!(c.op_ends.len(), N.div_ceil(OP_RECTS_MAX), "{name}");
+            let drawn = per_op(&c, *vr);
+            assert!(drawn.iter().all(|&n| n <= OP_RECTS_MAX), "{name}: {drawn:?}");
+            assert_eq!(drawn.iter().sum::<usize>(), N, "{name}");
+            // Even a full op of the costliest kind fits one submit, so no range is over the limit.
+            let ranges = c.split_ops(limit);
+            assert!(ranges.iter().all(|r| r.len() <= limit), "{name}: {ranges:?}");
+            assert_eq!(ranges.last().map(|r| r.end), Some(c.len()), "{name}");
+        }
+    }
+
+    #[test]
     fn split_at_op_boundaries() {
         let mut c = CmdBuf::new_for_test();
         for i in 0..50 {
