@@ -156,6 +156,10 @@ is used for timestamps for synthesized events.
 
 ### Additions
 
+- `backend::renderer::etna`: a renderer for the Vivante 2D core through mainline
+  etnaviv (feature `renderer_etna`; libdrm_etnaviv is loaded at runtime).
+  Validated on the i.MX8MP's GC520L only.
+
 - `XWayland::spawn_with_inherited_env` starts `Xwayland` with the compositor's
   whole environment, instead of only `PATH` and
   `XDG_RUNTIME_DIR`. This lets `Xwayland` find GPU drivers installed outside
