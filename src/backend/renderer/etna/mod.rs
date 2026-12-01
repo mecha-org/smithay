@@ -1077,6 +1077,12 @@ pub mod test_support {
     /// Most words one `Device::submit` takes.
     pub const MAX_SUBMIT_WORDS: usize = super::device::MAX_SUBMIT_WORDS;
 
+    /// The intermediate sizes a filtered draw of a `src_w`×`src_h` source onto `dst_w`×`dst_h`
+    /// chains through (empty for one pass), or `None` when it cannot be planned.
+    pub fn filter_chain(src_w: f64, src_h: f64, dst_w: i32, dst_h: i32) -> Option<Vec<(i32, i32)>> {
+        super::filter_chain(src_w, src_h, dst_w, dst_h)
+    }
+
     /// Number of live entries in the renderer's bind-target cache.
     pub fn target_cache_len(r: &super::EtnaRenderer) -> usize {
         r.target_cache.len()

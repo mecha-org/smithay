@@ -3124,3 +3124,611 @@ mod yuv {
         assert!(compared >= 2, "only {compared} draws compared against GLES");
     }
 }
+
+// --- Coverage owed before the 2D renderer becomes the default (phase 5) ------------------------
+// Chained, XRGB, tiled-fade, mixed copy/blend and transformed filter paths, and the capture
+// primitives (`Offscreen`, `Blit`, `ExportMem`) in both target formats.
+
+#[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
+mod coverage {
+    use smithay::{
+        backend::{
+            allocator::{Fourcc, Modifier},
+            renderer::{
+                Bind, Blit, ExportMem, Frame, Offscreen, Renderer, Texture, TextureFilter, TextureMapping,
+                etna::{EtnaBuffer, EtnaError, EtnaRenderer, test_support},
+            },
+        },
+        utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform},
+    };
+
+    use super::{etna_util, skip};
+    use etna_util::{
+        Img, SceneOp, YuvLayout, assert_close, assert_close_where, diff_stats, ref_scale_bilinear_hw,
+        render_scene,
+    };
+
+    /// What a target holds before a draw: alpha 0, so an untouched pixel never passes for a
+    /// drawn one.
+    const SENTINEL: u32 = 0x0012_3456;
+    const BG: u32 = 0xff20_3040;
+    /// The chained draw: a 2000×8 source onto 4×8 (x at 0.002, beyond one pass's 0.02).
+    const CHAIN_SRC: (usize, usize) = (2000, 8);
+    const CHAIN_DST: (i32, i32, i32, i32) = (2, 3, 4, 8);
+    /// Non-square, and large enough for `CHAIN_DST` under every output transform.
+    const CHAIN_MODE: (i32, i32) = (16, 12);
+
+    /// `ops` on a fresh LINEAR ARGB `mode` target filled with [`SENTINEL`], read back.
+    #[track_caller]
+    fn scene(r: &mut EtnaRenderer, mode: (i32, i32), output: Transform, ops: &[SceneOp]) -> Img {
+        let mut t = etna_util::gbm_dmabuf(Fourcc::Argb8888, mode.0 as u32, mode.1 as u32).unwrap();
+        etna_util::write_dmabuf(&t, &Img::filled(mode.0 as usize, mode.1 as usize, SENTINEL));
+        render_scene(r, &mut t, mode.into(), output, ops).unwrap_or_else(|e| panic!("render_scene: {e:?}"));
+        etna_util::read_dmabuf(&t)
+    }
+
+    fn logical(output: Transform, mode: (i32, i32)) -> (i32, i32) {
+        let s = output.transform_size(Size::<i32, Physical>::from(mode));
+        (s.w, s.h)
+    }
+
+    fn clear_all(output: Transform, mode: (i32, i32)) -> SceneOp {
+        let (w, h) = logical(output, mode);
+        SceneOp::Clear {
+            argb: BG,
+            rects: vec![(0, 0, w, h)],
+        }
+    }
+
+    fn whole(img: &Img) -> (f64, f64, f64, f64) {
+        (0.0, 0.0, img.w as f64, img.h as f64)
+    }
+
+    /// A draw of all of `img` (imported as `fourcc`) onto `dst`, damaged everywhere.
+    fn texture(
+        img: &Img,
+        fourcc: Fourcc,
+        dst: (i32, i32, i32, i32),
+        opaque: Vec<(i32, i32, i32, i32)>,
+        alpha: f32,
+    ) -> SceneOp {
+        SceneOp::Texture {
+            img: img.clone(),
+            fourcc,
+            src: whole(img),
+            dst,
+            damage: vec![(0, 0, dst.2, dst.3)],
+            opaque,
+            transform: Transform::Normal,
+            alpha,
+        }
+    }
+
+    fn inside(x: usize, y: usize, r: (i32, i32, i32, i32)) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
+    }
+
+    /// `base` with `img` written (not blended) at `at`.
+    fn placed(base: &Img, img: &Img, at: (i32, i32)) -> Img {
+        let mut out = base.clone();
+        out.blend_from(img, false, (0, 0, img.w as i32, img.h as i32), at, 255, false);
+        out
+    }
+
+    /// `img` filtered through `chain` then onto `dst_w`×`dst_h`, each pass modelled on the
+    /// previous pass's model output (the hardware's intermediates are 8-bit ARGB scratch).
+    fn chain_model(img: &Img, chain: &[(i32, i32)], dst_w: i32, dst_h: i32) -> Img {
+        let mut cur = img.clone();
+        for &(w, h) in chain.iter().chain([(dst_w, dst_h)].iter()) {
+            cur = ref_scale_bilinear_hw(&cur, whole(&cur), w, h);
+        }
+        cur
+    }
+
+    #[track_caller]
+    fn assert_alpha_ff(img: &Img, area: (i32, i32, i32, i32), what: &str) {
+        for y in area.1..area.1 + area.3 {
+            for x in area.0..area.0 + area.2 {
+                let p = img.get(x as usize, y as usize);
+                assert_eq!(p >> 24, 0xff, "{what}: alpha at ({x},{y}) is {p:#010x}");
+            }
+        }
+    }
+
+    /// Per-channel absolute differences of `a` and `b` inside `area`: (mean, max).
+    fn stats_in(a: &Img, b: &Img, area: (i32, i32, i32, i32)) -> (f64, u32) {
+        let crop = |img: &Img| {
+            Img::new(area.2 as usize, area.3 as usize, |x, y| {
+                img.get(x + area.0 as usize, y + area.1 as usize)
+            })
+        };
+        diff_stats(&crop(a), &crop(b), |_, _| true)
+    }
+
+    #[allow(clippy::disallowed_macros)] // measured diffs go to the report
+    fn log(what: &str, msg: &str) {
+        eprintln!("COVERAGE {what}: {msg}");
+    }
+
+    /// Premultiplied and translucent (alpha 64–255 along x), colour along x and y, and blue
+    /// 50-px bands so the 1/8 passes have edges to filter.
+    fn chain_source() -> Img {
+        let (w, h) = CHAIN_SRC;
+        Img::new(w, h, |x, y| {
+            let a = 64 + (x * 191 / (w - 1)) as u32;
+            let c = |v: usize| v as u32 * a / 255;
+            a << 24 | c(x * 255 / (w - 1)) << 16 | c(y * 255 / (h - 1)) << 8 | c((x / 50 + y) % 2 * 200 + 30)
+        })
+    }
+
+    /// The chain the 2000×8 → 4×8 draw takes, asserted to have at least two intermediates.
+    fn chain() -> Vec<(i32, i32)> {
+        let (sw, sh) = CHAIN_SRC;
+        let chain = test_support::filter_chain(sw as f64, sh as f64, CHAIN_DST.2, CHAIN_DST.3)
+            .expect("2000x8 -> 4x8 is plannable");
+        assert!(chain.len() >= 2, "expected >= 2 intermediates, got {chain:?}");
+        chain
+    }
+
+    /// A translucent 2000×8 ARGB source onto 4×8, blended: three passes (two scratch
+    /// intermediates), within 3 per pass of the model applied pass by pass.
+    #[test]
+    fn chain_three_pass() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let chain = chain();
+        let img = chain_source();
+        let got = scene(
+            &mut r,
+            CHAIN_MODE,
+            Transform::Normal,
+            &[
+                clear_all(Transform::Normal, CHAIN_MODE),
+                texture(&img, Fourcc::Argb8888, CHAIN_DST, vec![], 1.0),
+            ],
+        );
+        let scaled = chain_model(&img, &chain, CHAIN_DST.2, CHAIN_DST.3);
+        let mut want = Img::filled(CHAIN_MODE.0 as usize, CHAIN_MODE.1 as usize, BG);
+        etna_util::ref_over_premul_alpha(&mut want, &scaled, (CHAIN_DST.0, CHAIN_DST.1), 255);
+        let passes = chain.len() + 1;
+        let (mean, max) = stats_in(&got, &want, CHAIN_DST);
+        log(
+            "chain_three_pass",
+            &format!("chain {chain:?}, {passes} passes: mean {mean:.3} max {max}"),
+        );
+        assert_close(&got, &want, 3 * passes as u8, &format!("chain {chain:?}"));
+    }
+
+    /// The same chained draw from an XRGB source whose X byte is 0: alpha 0xff everywhere it
+    /// drew, and bit-exact to the same RGB drawn from an opaque ARGB source.
+    #[test]
+    fn chain_xrgb_opaque() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        chain();
+        let (w, h) = CHAIN_SRC;
+        let rgb = Img::new(w, h, |x, y| {
+            ((x * 255 / (w - 1)) as u32) << 16
+                | ((y * 255 / (h - 1)) as u32) << 8
+                | ((x / 50 + y) % 2 * 200 + 30) as u32
+        });
+        let argb = etna_util::opaque(&rgb);
+        let full = vec![(0, 0, CHAIN_DST.2, CHAIN_DST.3)];
+        // No clear: the SENTINEL's alpha 0 shows any pixel written without alpha 0xff.
+        let xrgb = scene(
+            &mut r,
+            CHAIN_MODE,
+            Transform::Normal,
+            &[texture(&rgb, Fourcc::Xrgb8888, CHAIN_DST, full.clone(), 1.0)],
+        );
+        let opaque = scene(
+            &mut r,
+            CHAIN_MODE,
+            Transform::Normal,
+            &[texture(&argb, Fourcc::Argb8888, CHAIN_DST, full, 1.0)],
+        );
+        assert_alpha_ff(&xrgb, CHAIN_DST, "xrgb chain");
+        assert_close(&xrgb, &opaque, 0, "xrgb chain vs argb-opaque chain");
+    }
+
+    /// A SUPER_TILED XRGB source (X = 0, drawn by GLES) at 0.75× faded to 0.6: bit-exact to
+    /// the same draw from a LINEAR XRGB copy, and within 4 of the fade model.
+    #[test]
+    fn tiled_xrgb_fade() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (w, h) = (160, 120);
+        let rects: Vec<_> = etna_util::block_rects(w, h, 5, 4)
+            .into_iter()
+            .map(|(x, y, bw, bh, c)| (x, y, bw, bh, c & 0x00ff_ffff))
+            .collect();
+        let tiled = etna_util::gles_pattern(Modifier::Vivante_super_tiled, w, h, &rects)
+            .unwrap_or_else(|e| panic!("super-tiled source: {e}"));
+        let blocks = etna_util::blocks(w as usize, h as usize, 5, 4);
+        let img = Img::new(blocks.w, blocks.h, |x, y| blocks.get(x, y) & 0x00ff_ffff);
+        // GLES really wrote X = 0: read as ARGB and copied 1:1, it shows alpha 0.
+        let raw = scene(
+            &mut r,
+            (w, h),
+            Transform::Normal,
+            &[SceneOp::Dmabuf {
+                dmabuf: tiled.clone(),
+                src: (0.0, 0.0, w as f64, h as f64),
+                dst: (0, 0, w, h),
+                damage: vec![(0, 0, w, h)],
+                opaque: vec![(0, 0, w, h)],
+                transform: Transform::Normal,
+                alpha: 1.0,
+            }],
+        );
+        assert_close(&raw, &img, 0, "super-tiled source holds X = 0");
+        let tiled = etna_util::with_fourcc(&tiled, Fourcc::Xrgb8888);
+        let linear = etna_util::gbm_dmabuf(Fourcc::Xrgb8888, w as u32, h as u32).unwrap();
+        etna_util::write_dmabuf(&linear, &img);
+        let mode = (140, 100);
+        let dst = (5, 4, 120, 90);
+        let draw = |r: &mut EtnaRenderer, d: &smithay::backend::allocator::dmabuf::Dmabuf| {
+            scene(
+                r,
+                mode,
+                Transform::Normal,
+                &[
+                    clear_all(Transform::Normal, mode),
+                    SceneOp::Dmabuf {
+                        dmabuf: d.clone(),
+                        src: (0.0, 0.0, w as f64, h as f64),
+                        dst,
+                        damage: vec![(0, 0, dst.2, dst.3)],
+                        opaque: vec![],
+                        transform: Transform::Normal,
+                        alpha: 0.6,
+                    },
+                ],
+            )
+        };
+        let want = draw(&mut r, &linear);
+        let got = draw(&mut r, &tiled);
+        assert_close(&got, &want, 0, "super-tiled xrgb fade vs linear");
+        let scaled = ref_scale_bilinear_hw(&etna_util::opaque(&img), whole(&img), dst.2, dst.3);
+        let mut model = Img::filled(mode.0 as usize, mode.1 as usize, BG);
+        etna_util::ref_over_premul_alpha(&mut model, &scaled, (dst.0, dst.1), 153);
+        let (mean, max) = stats_in(&want, &model, dst);
+        log(
+            "tiled_xrgb_fade",
+            &format!("linear vs model: mean {mean:.3} max {max}"),
+        );
+        assert_close(&want, &model, 4, "linear xrgb fade vs model");
+    }
+
+    /// A translucent ARGB source at 1.5× with an opaque region over the left half of dst: the
+    /// left half copied (bit-exact to the copy-only draw), the right half blended (within 3 of
+    /// the OVER model, and bit-exact to the blend-only draw), so no seam column between them.
+    #[test]
+    fn scaled_mixed_copy_blend() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let img = Img::new(80, 60, |x, y| {
+            let a = 60 + (x * 120 / 79 + y * 60 / 59) as u32;
+            let c = |v: usize| (v as u32 % 256) * a / 255;
+            a << 24 | c(x * 3 + y) << 16 | c(y * 4) << 8 | c(255 - x * 2)
+        });
+        let mode = (130, 100);
+        let dst = (4, 3, 120, 90);
+        let draw = |r: &mut EtnaRenderer, opaque: Vec<(i32, i32, i32, i32)>| {
+            scene(
+                r,
+                mode,
+                Transform::Normal,
+                &[
+                    clear_all(Transform::Normal, mode),
+                    texture(&img, Fourcc::Argb8888, dst, opaque, 1.0),
+                ],
+            )
+        };
+        let mixed = draw(&mut r, vec![(0, 0, 60, 90)]);
+        let copy_only = draw(&mut r, vec![(0, 0, 120, 90)]);
+        let blend_only = draw(&mut r, vec![]);
+        let (left, right) = ((4, 3, 60, 90), (64, 3, 60, 90));
+
+        let scaled = ref_scale_bilinear_hw(&img, whole(&img), dst.2, dst.3);
+        let bg = Img::filled(mode.0 as usize, mode.1 as usize, BG);
+        let copy_model = placed(&bg, &scaled, (dst.0, dst.1));
+        let mut over_model = bg.clone();
+        etna_util::ref_over_premul_alpha(&mut over_model, &scaled, (dst.0, dst.1), 255);
+
+        assert_close_where(&mixed, &copy_only, 0, "left half vs copy-only", |x, y| {
+            inside(x, y, left)
+        });
+        assert_close_where(&mixed, &blend_only, 0, "right half vs blend-only", |x, y| {
+            inside(x, y, right)
+        });
+        let (mean, max) = stats_in(&mixed, &over_model, right);
+        log(
+            "scaled_mixed_copy_blend",
+            &format!("right half vs over model: mean {mean:.3} max {max}"),
+        );
+        assert_close_where(&mixed, &over_model, 3, "right half vs over model", |x, y| {
+            inside(x, y, right)
+        });
+        assert_close_where(&mixed, &copy_model, 3, "left half vs copy model", |x, y| {
+            inside(x, y, left)
+        });
+        assert_close_where(&mixed, &bg, 0, "outside dst", |x, y| !inside(x, y, dst));
+    }
+
+    /// XRGB (X = 0) at 0.5× under `_90`: alpha 0xff everywhere it drew, and bit-exact to the
+    /// `Normal` draw rotated on the CPU.
+    #[test]
+    fn xrgb_filter_rotate_opaque() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let rgb = Img::new(90, 70, |x, y| {
+            ((x * 3) as u32 % 256) << 16 | ((y * 5) as u32 % 256) << 8 | ((x ^ y) as u32 % 256)
+        });
+        let size = (45, 35);
+        // No clear: the SENTINEL's alpha 0 shows any pixel written without alpha 0xff.
+        let normal = scene(
+            &mut r,
+            size,
+            Transform::Normal,
+            &[texture(
+                &rgb,
+                Fourcc::Xrgb8888,
+                (0, 0, size.0, size.1),
+                vec![],
+                1.0,
+            )],
+        );
+        assert_alpha_ff(&normal, (0, 0, size.0, size.1), "Normal");
+        let t = Transform::_90;
+        let mode = (50, 60);
+        let dst = (2, 3, size.0, size.1);
+        let got = scene(
+            &mut r,
+            mode,
+            t,
+            &[texture(&rgb, Fourcc::Xrgb8888, dst, vec![], 1.0)],
+        );
+        let area = etna_util::transform_rect(t, dst, logical(t, mode));
+        let bg = Img::filled(mode.0 as usize, mode.1 as usize, SENTINEL);
+        let want = placed(&bg, &etna_util::ref_transform(&normal, t), (area.0, area.1));
+        assert_alpha_ff(&got, area, "_90");
+        assert_close(&got, &want, 0, "_90 vs rotated Normal");
+    }
+
+    /// The `chain_three_pass` draw under `Flipped90`: bit-exact to the `Normal` chained draw
+    /// rotated on the CPU.
+    #[test]
+    fn chain_transformed() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        chain();
+        let img = chain_source();
+        let size = (CHAIN_DST.2, CHAIN_DST.3);
+        let normal = scene(
+            &mut r,
+            size,
+            Transform::Normal,
+            &[
+                clear_all(Transform::Normal, size),
+                texture(&img, Fourcc::Argb8888, (0, 0, size.0, size.1), vec![], 1.0),
+            ],
+        );
+        let t = Transform::Flipped90;
+        let got = scene(
+            &mut r,
+            CHAIN_MODE,
+            t,
+            &[
+                clear_all(t, CHAIN_MODE),
+                texture(&img, Fourcc::Argb8888, CHAIN_DST, vec![], 1.0),
+            ],
+        );
+        let area = etna_util::transform_rect(t, CHAIN_DST, logical(t, CHAIN_MODE));
+        let bg = Img::filled(CHAIN_MODE.0 as usize, CHAIN_MODE.1 as usize, BG);
+        let want = placed(&bg, &etna_util::ref_transform(&normal, t), (area.0, area.1));
+        assert_close(&got, &want, 0, "Flipped90 chain vs rotated Normal");
+    }
+
+    /// An NV12 2000×8 source onto 4×8: the chain's first pass converts YUV to RGB, the later
+    /// ones read ARGB scratch. Within 3 per pass of the model applied pass by pass to the CPU
+    /// conversion; alpha 0xff everywhere it drew.
+    #[test]
+    fn yuv_chain_device() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let chain = chain();
+        let (w, h) = CHAIN_SRC;
+        let l = YuvLayout::packed(Fourcc::Nv12, w as u32, h as u32);
+        let d = etna_util::yuv_dmabuf(&l).unwrap_or_else(|e| panic!("{l:?}: {e}"));
+        etna_util::write_yuv(&d, &l, 17);
+        let img = etna_util::ref_yuv(&l, 17);
+        let got = scene(
+            &mut r,
+            CHAIN_MODE,
+            Transform::Normal,
+            &[SceneOp::Dmabuf {
+                dmabuf: d,
+                src: whole(&img),
+                dst: CHAIN_DST,
+                damage: vec![(0, 0, CHAIN_DST.2, CHAIN_DST.3)],
+                opaque: vec![],
+                transform: Transform::Normal,
+                alpha: 1.0,
+            }],
+        );
+        let scaled = chain_model(&img, &chain, CHAIN_DST.2, CHAIN_DST.3);
+        let bg = Img::filled(CHAIN_MODE.0 as usize, CHAIN_MODE.1 as usize, SENTINEL);
+        let want = placed(&bg, &scaled, (CHAIN_DST.0, CHAIN_DST.1));
+        let passes = chain.len() + 1;
+        let (mean, max) = stats_in(&got, &want, CHAIN_DST);
+        log(
+            "yuv_chain_device",
+            &format!("chain {chain:?}, {passes} passes: mean {mean:.3} max {max}"),
+        );
+        assert_alpha_ff(&got, CHAIN_DST, "nv12 chain");
+        assert_close(&got, &want, 3 * passes as u8, &format!("nv12 chain {chain:?}"));
+    }
+
+    fn prect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    fn brect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, BufferCoord> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// Mapped bytes as a `w`×`h` image, asserting the rows are tightly packed (`w·4`).
+    #[track_caller]
+    fn tight_pixels(bytes: &[u8], w: usize, h: usize, what: &str) -> Img {
+        assert_eq!(
+            bytes.len(),
+            w * h * 4,
+            "{what}: mapping is not {w}x{h} tightly packed"
+        );
+        let px = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        Img { w, h, px }
+    }
+
+    /// An XRGB LINEAR dmabuf framebuffer holding X = 0, blitted whole into an ARGB `Offscreen`
+    /// buffer and read with `copy_framebuffer` as ARGB8888: alpha 0xff everywhere, RGB exact.
+    #[test]
+    fn blit_xrgb_into_argb_is_opaque() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (w, h) = (97, 61);
+        let u = etna_util::unique(w as usize, h as usize);
+        let img = Img::new(u.w, u.h, |x, y| u.get(x, y) & 0x00ff_ffff);
+        let mut a = etna_util::gbm_dmabuf(Fourcc::Xrgb8888, w as u32, h as u32).unwrap();
+        etna_util::write_dmabuf(&a, &img);
+        let mut buf: EtnaBuffer =
+            Offscreen::<EtnaBuffer>::create_buffer(&mut r, Fourcc::Argb8888, (w, h).into()).unwrap();
+        let mapping = {
+            let fa = r.bind(&mut a).unwrap();
+            let mut fb = r.bind(&mut buf).unwrap();
+            // Not waited for: copy_framebuffer waits for the blit itself.
+            let _sync = r
+                .blit(
+                    &fa,
+                    &mut fb,
+                    prect(0, 0, w, h),
+                    prect(0, 0, w, h),
+                    TextureFilter::Nearest,
+                )
+                .unwrap();
+            r.copy_framebuffer(&fb, brect(0, 0, w, h), Fourcc::Argb8888)
+                .unwrap()
+        };
+        assert_eq!(TextureMapping::format(&mapping), Fourcc::Argb8888);
+        let got = tight_pixels(
+            r.map_texture(&mapping).unwrap(),
+            w as usize,
+            h as usize,
+            "blit capture",
+        );
+        assert_close(&got, &etna_util::opaque(&img), 0, "xrgb -> argb offscreen blit");
+    }
+
+    /// `Offscreen` buffers of ARGB8888 and XRGB8888, 97×61 (a stride with padding): cleared,
+    /// one opaque and one translucent solid drawn, then `copy_framebuffer` of the whole buffer
+    /// and of a 13×7 region at (5, 3) (which sees the background and both solids). Bytes match
+    /// the model, rows are tightly packed, and the other format is refused.
+    #[test]
+    fn offscreen_capture_formats() {
+        let Some(mut r) = etna_util::renderer() else {
+            return skip();
+        };
+        let (w, h) = (97, 61);
+        let opaque = ((8, 5, 40, 30), 0xff33_6699u32);
+        let translucent = ((14, 8, 60, 35), 0x8040_2010u32);
+        let region = (5, 3, 13, 7);
+        let want = Img::new(w as usize, h as usize, |x, y| {
+            let mut p = BG;
+            if inside(x, y, opaque.0) {
+                p = opaque.1;
+            }
+            if inside(x, y, translucent.0) {
+                p = etna_util::over_premul(translucent.1, p, 255);
+            }
+            p
+        });
+        for (fourcc, other) in [
+            (Fourcc::Argb8888, Fourcc::Xrgb8888),
+            (Fourcc::Xrgb8888, Fourcc::Argb8888),
+        ] {
+            let mut buf: EtnaBuffer =
+                Offscreen::<EtnaBuffer>::create_buffer(&mut r, fourcc, (w, h).into()).unwrap();
+            let fb = {
+                let mut fb = r.bind(&mut buf).unwrap();
+                let mut f = r.render(&mut fb, (w, h).into(), Transform::Normal).unwrap();
+                f.clear(etna_util::color(BG), &[prect(0, 0, w, h)]).unwrap();
+                for ((x, y, rw, rh), c) in [opaque, translucent] {
+                    f.draw_solid(prect(x, y, rw, rh), &[prect(0, 0, rw, rh)], etna_util::color(c))
+                        .unwrap();
+                }
+                // Not waited for: copy_framebuffer waits for the GPU itself.
+                let _not_waited = f.finish().unwrap();
+                fb
+            };
+            let m = r.copy_framebuffer(&fb, brect(0, 0, w, h), fourcc).unwrap();
+            assert_eq!(
+                (m.width(), m.height(), TextureMapping::format(&m)),
+                (w as u32, h as u32, fourcc)
+            );
+            let all = tight_pixels(
+                r.map_texture(&m).unwrap(),
+                w as usize,
+                h as usize,
+                &format!("{fourcc:?} whole"),
+            );
+            // The translucent solid's OVER rounds within 1 (`draw_solid_translucent_blends`).
+            assert_close(&all, &want, 1, &format!("{fourcc:?} whole buffer"));
+            assert_close_where(
+                &all,
+                &want,
+                0,
+                &format!("{fourcc:?} outside the blend"),
+                |x, y| !inside(x, y, translucent.0),
+            );
+
+            let (rx, ry, rw, rh) = region;
+            let m = r.copy_framebuffer(&fb, brect(rx, ry, rw, rh), fourcc).unwrap();
+            assert_eq!((m.width(), m.height()), (rw as u32, rh as u32));
+            let part = tight_pixels(
+                r.map_texture(&m).unwrap(),
+                rw as usize,
+                rh as usize,
+                &format!("{fourcc:?} region"),
+            );
+            let crop = Img::new(rw as usize, rh as usize, |x, y| {
+                all.get(x + rx as usize, y + ry as usize)
+            });
+            assert_close(&part, &crop, 0, &format!("{fourcc:?} region vs whole"));
+            let seen: std::collections::HashSet<u32> = part.px.iter().copied().collect();
+            assert!(
+                seen.len() >= 3,
+                "{fourcc:?} region sees bg and both solids: {seen:x?}"
+            );
+
+            assert!(
+                matches!(
+                    r.copy_framebuffer(&fb, brect(0, 0, w, h), other),
+                    Err(EtnaError::UnsupportedFormat(f)) if f == other
+                ),
+                "{fourcc:?} buffer read as {other:?}"
+            );
+        }
+    }
+}

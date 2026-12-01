@@ -352,6 +352,24 @@ pub fn gles_pattern(
     Ok(dmabuf)
 }
 
+/// The same memory and planes as `d` (fds duplicated), described as `fourcc`: e.g. an ARGB8888
+/// buffer read as XRGB8888.
+#[cfg(feature = "backend_gbm")]
+pub fn with_fourcc(
+    d: &smithay::backend::allocator::dmabuf::Dmabuf,
+    fourcc: smithay::backend::allocator::Fourcc,
+) -> smithay::backend::allocator::dmabuf::Dmabuf {
+    use smithay::backend::allocator::{
+        Buffer,
+        dmabuf::{Dmabuf, DmabufFlags},
+    };
+    let mut b = Dmabuf::builder(d.size(), fourcc, d.format().modifier, DmabufFlags::empty());
+    for ((fd, offset), stride) in d.handles().zip(d.offsets()).zip(d.strides()) {
+        b.add_plane(fd.try_clone_to_owned().expect("dup dmabuf fd"), offset, stride);
+    }
+    b.build().expect("dmabuf planes")
+}
+
 /// smithay's GlesRenderer on renderD128 (the 3D GPU), on a fresh EGL display and context.
 #[cfg(all(feature = "backend_gbm", feature = "renderer_gl"))]
 pub fn gles_renderer() -> Result<smithay::backend::renderer::gles::GlesRenderer, String> {
