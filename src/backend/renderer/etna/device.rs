@@ -135,8 +135,10 @@ pub struct Core2d {
 
 /// Find the first etnaviv render node with a 2D-only core.
 ///
-/// Returns `Ok(None)` when libdrm_etnaviv is missing or no node has such a core,
-/// and `Err` only for unexpected ioctl failures.
+/// A node whose probe fails unexpectedly (an `etna_device_new` or param ioctl error) is logged
+/// and skipped, and the search goes on to the next node. Returns `Ok(None)` when libdrm_etnaviv
+/// is missing or no node has such a core, and `Err` only when no node has one and at least one
+/// node failed to probe (the first such error).
 pub fn find_2d_device() -> Result<Option<Core2d>, EtnaError> {
     let lib = match ffi::lib() {
         Ok(lib) => lib,
@@ -145,6 +147,7 @@ pub fn find_2d_device() -> Result<Option<Core2d>, EtnaError> {
             return Ok(None);
         }
     };
+    let mut first_err = None;
     for path in render_nodes() {
         let Ok(file) = OpenOptions::new()
             .read(true)
@@ -161,7 +164,10 @@ pub fn find_2d_device() -> Result<Option<Core2d>, EtnaError> {
         // SAFETY: fd is a valid etnaviv render node; the dup is owned by the etna_device.
         let dev = unsafe { (lib.etna_device_new_dup)(fd.as_raw_fd()) };
         if dev.is_null() {
-            return Err(EtnaError::Device("etna_device_new"));
+            let err = EtnaError::Device("etna_device_new");
+            warn!(?path, ?err, "etnaviv: probing render node failed, skipping it");
+            first_err.get_or_insert(err);
+            continue;
         }
         let found = probe_core(lib, dev);
         if let Ok(Some(p)) = &found {
@@ -170,16 +176,23 @@ pub fn find_2d_device() -> Result<Option<Core2d>, EtnaError> {
         }
         // SAFETY: dev is live, every gpu made from it is deleted, and it is deleted once.
         unsafe { (lib.etna_device_del)(dev) };
-        if let Some(p) = found? {
-            return Ok(Some(Core2d {
-                fd,
-                path,
-                model: p.model,
-                revision: p.revision,
-            }));
+        match found {
+            Ok(Some(p)) => {
+                return Ok(Some(Core2d {
+                    fd,
+                    path,
+                    model: p.model,
+                    revision: p.revision,
+                }));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(?path, ?err, "etnaviv: probing render node failed, skipping it");
+                first_err.get_or_insert(err);
+            }
         }
     }
-    Ok(None)
+    first_err.map_or(Ok(None), Err)
 }
 
 /// An etnaviv 2D core with its pipe and command stream.
