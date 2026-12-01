@@ -1,8 +1,37 @@
-//! Vivante register and command-stream definitions, generated from the rnndb headers in
-//! Weston's etnaviv renderer (common, cmdstream, state, state_2d); copied from the etna spike.
-//! `VIVS_DE_TILE_CONFIG` (0x1328) and `VIVS_DE_BW_CONFIG` (0x12f0) match
-//! `g2d-probe/src/hw/regs_extra.h` (rnndb state_2d.xml). The `VIVS_DE_HORI_FILTER_KERNEL(i)` and
-//! `VIVS_DE_VERTI_FILTER_KERNEL(i)` array addresses come from `g2d-probe/src/hw/state_2d.xml.h`.
+//! Vivante register and command-stream definitions, transcribed to Rust from the
+//! rules-ng-ng headers `common.xml.h`, `cmdstream.xml.h`, `state.xml.h` and `state_2d.xml.h`
+//! (rnndb, as shipped with Weston's etnaviv renderer; source XML dated 2019-01 to 2023-11).
+//! `VIVS_DE_TILE_CONFIG`, `VIVS_DE_BW_CONFIG` and the `VIVS_DE_HORI_FILTER_KERNEL(i)` /
+//! `VIVS_DE_VERTI_FILTER_KERNEL(i)` array addresses come from the same `state_2d.xml.h`.
+//!
+//! The headers carry the following notice (`cmdstream.xml.h` gives the years as 2012-2019):
+//!
+//! ```text
+//! Copyright (C) 2012-2023 by the following authors:
+//! - Wladimir J. van der Laan <laanwj@gmail.com>
+//! - Christian Gmeiner <christian.gmeiner@gmail.com>
+//! - Lucas Stach <l.stach@pengutronix.de>
+//! - Russell King <rmk@arm.linux.org.uk>
+//!
+//! Permission is hereby granted, free of charge, to any person obtaining a
+//! copy of this software and associated documentation files (the "Software"),
+//! to deal in the Software without restriction, including without limitation
+//! the rights to use, copy, modify, merge, publish, distribute, sub license,
+//! and/or sell copies of the Software, and to permit persons to whom the
+//! Software is furnished to do so, subject to the following conditions:
+//!
+//! The above copyright notice and this permission notice (including the
+//! next paragraph) shall be included in all copies or substantial portions
+//! of the Software.
+//!
+//! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//! IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//! FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL
+//! THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//! LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+//! FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+//! DEALINGS IN THE SOFTWARE.
+//! ```
 #![allow(
     dead_code,
     non_snake_case,
