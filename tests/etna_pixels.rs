@@ -1589,7 +1589,7 @@ mod capture {
     /// XRGB sources with X bytes 0x00 and mixed junk.
     fn xrgb_sources(w: usize, h: usize) -> [(&'static str, Img); 2] {
         let rgb = |x: usize, y: usize| {
-            ((x * 3) as u32 % 256) << 16 | ((y * 5) as u32 % 256) << 8 | (x ^ y) as u32 % 256
+            (((x * 3) as u32 % 256) << 16) | (((y * 5) as u32 % 256) << 8) | ((x ^ y) as u32 % 256)
         };
         [
             ("x=0x00", Img::new(w, h, rgb)),

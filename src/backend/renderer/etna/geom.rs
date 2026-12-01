@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(area(&copy_d) + area(&blend_d), 40 * 30);
         for y in 15..55 {
             for x in 5..55 {
-                let inside = x >= 10 && x < 50 && y >= 20 && y < 50;
+                let inside = (10..50).contains(&x) && (20..50).contains(&y);
                 let (c, b) = (covers(&copy_d, x, y), covers(&blend_d, x, y));
                 assert_eq!(c + b, inside as usize, "({x},{y}) covered {c}+{b}");
                 if inside {
