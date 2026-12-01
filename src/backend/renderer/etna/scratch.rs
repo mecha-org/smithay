@@ -133,22 +133,22 @@ impl<T: Clone> ScratchPool<T> {
         self.trim();
     }
 
-    /// Drop items unused for [`IDLE_FRAMES`] frames, then the least recently used ones until at
-    /// most [`MAX_ENTRIES`] items and [`MAX_BYTES`] remain.
+    /// Drop items unused for [`IDLE_FRAMES`] frames, then keep the most recently used ones that
+    /// fit in [`MAX_ENTRIES`] items and [`MAX_BYTES`], skipping any that would overflow the bytes.
     pub(crate) fn trim(&mut self) {
         let frame = self.frame;
         self.entries.retain(|e| frame - e.last_used < IDLE_FRAMES);
         self.entries.sort_by_key(|e| std::cmp::Reverse(e.last_used));
-        let mut bytes = 0;
-        let mut keep = 0;
-        for e in &self.entries {
+        // An item that does not fit the budget is dropped; older, smaller ones may still fit.
+        let (mut bytes, mut keep) = (0, 0);
+        self.entries.retain(|e| {
             if keep == MAX_ENTRIES || bytes + e.bytes > MAX_BYTES {
-                break;
+                return false;
             }
             bytes += e.bytes;
             keep += 1;
-        }
-        self.entries.truncate(keep);
+            true
+        });
     }
 
     /// Items in the pool.
@@ -306,6 +306,21 @@ mod tests {
         pool.frame += IDLE_FRAMES;
         pool.trim();
         assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn scratch_trim_keeps_smaller_after_oversized() {
+        let next = AtomicU32::new(0);
+        let mut pool = ScratchPool::<u32>::default();
+        for _ in 0..3 {
+            acquire(&mut pool, &next, 64, 64);
+        }
+        pool.end_frame(&SyncPoint::from(Pending));
+        // The most recent item alone is over the byte budget: it goes, the older small ones stay.
+        pool.acquire_with(64, 64, |_, _| Ok((99, MAX_BYTES + 1))).unwrap();
+        pool.end_frame(&SyncPoint::from(Pending));
+        assert_eq!(pool.len(), 3);
+        assert!(pool.entries.iter().all(|e| e.item != 99));
     }
 
     #[test]
