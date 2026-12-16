@@ -8,7 +8,10 @@ use std::{
     },
     path::PathBuf,
     ptr::{self, NonNull},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use tracing::{debug, warn};
@@ -29,6 +32,8 @@ const END_CLEARANCE: u32 = 2;
 pub(crate) const MAX_SUBMIT_WORDS: usize = (STREAM_WORDS - END_CLEARANCE) as usize;
 /// Cores probed per render node.
 const MAX_CORES: u32 = 4;
+/// Unique id assigned to each [`Device`] pipe so its own fences can be recognized.
+static NEXT_RING: AtomicU64 = AtomicU64::new(1);
 
 /// `etna_bo_cpu_prep` for reading.
 pub const PREP_READ: u32 = ffi::DRM_ETNA_PREP_READ;
@@ -208,6 +213,7 @@ pub struct Device {
     model: u32,
     revision: u32,
     features: [u64; 7],
+    ring: u64,
 }
 
 // SAFETY: the libdrm objects are only touched through `&mut self` (stream) or
@@ -230,6 +236,7 @@ impl Device {
             model: 0,
             revision: 0,
             features: [0; 7],
+            ring: NEXT_RING.fetch_add(1, Ordering::Relaxed),
         };
         // SAFETY: the etna_device owns a dup of fd, so its lifetime is independent of `d.fd`.
         d.dev = unsafe { (lib.etna_device_new_dup)(d.fd.as_raw_fd()) };
@@ -290,6 +297,11 @@ impl Device {
         &self.features
     }
 
+    /// Identifier of this device's 2D pipe, matching [`SyncFileFence::ring`].
+    pub(crate) fn ring(&self) -> u64 {
+        self.ring
+    }
+
     /// Copy `cmd` into the stream, patch its relocations and submit it to the 2D pipe.
     /// Never passes an in-fence; returns the job's `sync_file` out-fence.
     pub fn submit(&mut self, cmd: &CmdBuf) -> Result<SyncFileFence, EtnaError> {
@@ -343,7 +355,7 @@ impl Device {
             return Err(EtnaError::Submit(out));
         };
         // SAFETY: fd > 0, and `Device::new` keeps fd 0 occupied, so the kernel just installed it for us.
-        Ok(SyncFileFence(unsafe { OwnedFd::from_raw_fd(fd) }))
+        Ok(SyncFileFence::new(unsafe { OwnedFd::from_raw_fd(fd) }, self.ring))
     }
 }
 
