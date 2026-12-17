@@ -28,6 +28,7 @@ use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
         dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
+        keyboard::repeat::KeyRepeat,
         keyboard::{Keysym, LedState, XkbConfig},
         pointer::{CursorImageStatus, Focus, PointerHandle},
         tablet::TabletSeatHandler,
@@ -171,6 +172,7 @@ pub struct AnvilState<BackendData: Backend + 'static> {
 
     // input-related fields
     pub suppressed_keys: Vec<Keysym>,
+    pub key_repeat: KeyRepeat<AnvilState<BackendData>>,
     pub cursor_status: CursorImageStatus,
     pub seat_name: String,
     pub seat: Seat<AnvilState<BackendData>>,
@@ -258,10 +260,10 @@ impl<BackendData: Backend> SelectionHandler for AnvilState<BackendData> {
 
     #[cfg(feature = "xwayland")]
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
-        if let Some(xwm) = self.xwm.as_mut() {
-            if let Err(err) = xwm.new_selection(ty, source.map(|source| source.mime_types())) {
-                warn!(?err, ?ty, "Failed to set Xwayland selection");
-            }
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(err) = xwm.new_selection(ty, source.map(|source| source.mime_types()))
+        {
+            warn!(?err, ?ty, "Failed to set Xwayland selection");
         }
     }
 
@@ -274,10 +276,10 @@ impl<BackendData: Backend> SelectionHandler for AnvilState<BackendData> {
         _seat: Seat<Self>,
         _user_data: &(),
     ) {
-        if let Some(xwm) = self.xwm.as_mut() {
-            if let Err(err) = xwm.send_selection(ty, mime_type, fd) {
-                warn!(?err, "Failed to send primary (X11 -> Wayland)");
-            }
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(err) = xwm.send_selection(ty, mime_type, fd)
+        {
+            warn!(?err, "Failed to send primary (X11 -> Wayland)");
         }
     }
 }
@@ -447,12 +449,18 @@ impl<BackendData: Backend> XdgActivationHandler for AnvilState<BackendData> {
 
     fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
         if let Some((serial, seat)) = data.serial {
-            let keyboard = self.seat.get_keyboard().unwrap();
-            Seat::from_resource(&seat) == Some(self.seat.clone())
-                && keyboard
-                    .last_enter()
-                    .map(|last_enter| serial.is_no_older_than(&last_enter))
-                    .unwrap_or(false)
+            if Seat::from_resource(&seat) != Some(self.seat.clone()) {
+                return false;
+            }
+
+            // Allow tokens from a keyboard enter, pointer enter, or touch down
+            let keyboard_enter = self.seat.get_keyboard().unwrap().last_enter();
+            let pointer_enter = self.seat.get_pointer().and_then(|pointer| pointer.last_enter());
+            let touch_down = self.seat.get_touch().and_then(|touch| touch.last_down());
+            [keyboard_enter, pointer_enter, touch_down]
+                .into_iter()
+                .flatten()
+                .any(|last| serial.is_no_older_than(&last))
         } else {
             false
         }
@@ -508,6 +516,16 @@ impl<BackendData: Backend> XdgDecorationHandler for AnvilState<BackendData> {
 
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
+        }
+    }
+    fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        if let Some(window) = self
+            .space
+            .elements()
+            .find(|window| window.wl_surface().as_deref() == Some(toplevel.wl_surface()))
+        {
+            // The client forcefully goes back to CSD
+            window.set_ssd(false);
         }
     }
 }
@@ -743,7 +761,8 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
 
         let pointer = seat.add_pointer();
         seat.add_keyboard(XkbConfig::default(), 200, 25)
-            .expect("Failed to initialize the keyboard");
+            .expect("Failed to initialize the keyboard")
+            .set_compositor_side_repeat(true);
 
         let keyboard_shortcuts_inhibit_state = KeyboardShortcutsInhibitState::new::<Self>(&dh);
 
@@ -758,7 +777,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             display_handle: dh,
             socket_name,
             running: Arc::new(AtomicBool::new(true)),
-            handle,
+            handle: handle.clone(),
             space: Space::default(),
             popups: PopupManager::default(),
             compositor_state,
@@ -785,6 +804,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             image_copy_capture_state,
             dnd_icon: None,
             suppressed_keys: Vec::new(),
+            key_repeat: KeyRepeat::new(handle),
             cursor_status: CursorImageStatus::default_named(),
             seat_name,
             seat,
