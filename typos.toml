@@ -3,3 +3,6 @@
 [default.extend-words]
 WRONLY = "WRONLY"
 eis = "eis"
+LOD = "LOD"
+OPF = "OPF"
+Stach = "Stach"
