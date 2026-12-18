@@ -2087,14 +2087,21 @@ fn rotation_does_not_leak() {
         let mut cmd = CmdBuf::default();
         let normal = |cmd: &mut CmdBuf| {
             let s = test_support::linear_argb(cmd, &s_bo, T_SRC.0 as u32, T_SRC.1 as u32);
-            let nd = test_support::linear_argb(cmd, &norm_bo, nw as u32, nh as u32);
+            let norm_dst = test_support::linear_argb(cmd, &norm_bo, nw as u32, nh as u32);
             // Damage-sized pairs, so the plain blit is still drawing when the rotated op starts.
             for &r in &T_DAMAGE {
-                test_support::blit(cmd, &nd, &s, None, r, (r.0 + T_MARGIN, r.1 + T_MARGIN, r.2, r.3));
+                test_support::blit(
+                    cmd,
+                    &norm_dst,
+                    &s,
+                    None,
+                    r,
+                    (r.0 + T_MARGIN, r.1 + T_MARGIN, r.2, r.3),
+                );
             }
             test_support::blit(
                 cmd,
-                &nd,
+                &norm_dst,
                 &s,
                 None,
                 whole[0],

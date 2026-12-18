@@ -12,12 +12,24 @@ use crate::backend::renderer::sync::{Fence, Interrupted};
 
 /// A `sync_file` fd that signals when the GPU job it was exported from completes.
 #[derive(Debug)]
-pub struct SyncFileFence(pub(crate) OwnedFd);
+pub struct SyncFileFence {
+    fd: OwnedFd,
+    /// Identifies the [`Device`](super::device::Device) pipe that submitted the job.
+    ring: u64,
+}
 
 impl SyncFileFence {
+    pub(crate) fn new(fd: OwnedFd, ring: u64) -> Self {
+        Self { fd, ring }
+    }
+
+    pub(crate) fn ring(&self) -> u64 {
+        self.ring
+    }
+
     /// Poll for readability; `None` blocks until signalled.
     fn poll(&self, timeout: Option<&Timespec>) -> Result<bool, Errno> {
-        let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
+        let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
         poll(&mut fds, timeout).map(|n| n > 0)
     }
 }
@@ -48,6 +60,6 @@ impl Fence for SyncFileFence {
     }
 
     fn export(&self) -> Option<OwnedFd> {
-        self.0.as_fd().try_clone_to_owned().ok()
+        self.fd.as_fd().try_clone_to_owned().ok()
     }
 }

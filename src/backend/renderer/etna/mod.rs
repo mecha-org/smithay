@@ -554,12 +554,28 @@ impl Frame for EtnaFrame<'_, '_> {
     }
 
     fn wait(&mut self, sync: &SyncPoint) -> Result<(), EtnaError> {
-        sync.wait().map_err(|_| EtnaError::Interrupted)
+        self.renderer.wait(sync)
     }
 
     fn finish(mut self) -> Result<SyncPoint, EtnaError> {
         self.submit()
     }
+}
+
+/// Whether `sync` was produced by the 2D pipe identified by `ring`.
+fn is_own_fence(sync: &SyncPoint, ring: u64) -> bool {
+    sync.get::<SyncFileFence>().is_some_and(|f| f.ring() == ring)
+}
+
+/// Jobs on one 2D pipe run strictly in submission order (with a kernel PE2D flush and FE/PE stall
+/// between submits), so a fence from this renderer's own pipe needs no wait. Any other fence
+/// blocks on the CPU: libdrm's `etna_cmd_stream_flush2` pairs `ETNA_SUBMIT_FENCE_FD_IN` with
+/// `ETNA_SUBMIT_NO_IMPLICIT`, which would disable implicit sync for the whole submit.
+fn wait_for_ring(sync: &SyncPoint, ring: u64) -> Result<(), EtnaError> {
+    if is_own_fence(sync, ring) {
+        return Ok(());
+    }
+    sync.wait().map_err(|_| EtnaError::Interrupted)
 }
 
 impl Drop for EtnaFrame<'_, '_> {
@@ -748,7 +764,7 @@ impl Renderer for EtnaRenderer {
     }
 
     fn wait(&mut self, sync: &SyncPoint) -> Result<(), EtnaError> {
-        sync.wait().map_err(|_| EtnaError::Interrupted)
+        wait_for_ring(sync, self.device.ring())
     }
 
     fn cleanup_texture_cache(&mut self) -> Result<(), EtnaError> {
@@ -1256,5 +1272,44 @@ mod tests {
     fn texture_is_send_sync_static() {
         fn check<T: Clone + Send + Sync + 'static>() {}
         check::<EtnaTexture>();
+    }
+
+    #[test]
+    fn only_own_ring_fence_skips_wait() {
+        use crate::backend::renderer::sync::{Fence, Interrupted};
+
+        #[derive(Debug)]
+        struct RecordingFence(Arc<AtomicBool>);
+
+        impl Fence for RecordingFence {
+            fn is_signaled(&self) -> bool {
+                false
+            }
+            fn wait(&self) -> Result<(), Interrupted> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            fn is_exportable(&self) -> bool {
+                false
+            }
+            fn export(&self) -> Option<OwnedFd> {
+                None
+            }
+        }
+
+        // Unsignalled pipe read end: calling `sync.wait()` on it would block forever.
+        let (read_fd, _write_fd) = rustix::pipe::pipe().unwrap();
+        let own = SyncPoint::from(SyncFileFence::new(read_fd, 7));
+        assert!(is_own_fence(&own, 7));
+        assert!(!is_own_fence(&own, 8));
+        assert!(!is_own_fence(&SyncPoint::signaled(), 7));
+        assert!(!own.is_reached());
+        assert!(wait_for_ring(&own, 7).is_ok());
+
+        let waited = Arc::new(AtomicBool::new(false));
+        let foreign = SyncPoint::from(RecordingFence(waited.clone()));
+        assert!(!is_own_fence(&foreign, 7));
+        assert!(wait_for_ring(&foreign, 7).is_ok());
+        assert!(waited.load(Ordering::Relaxed));
     }
 }
